@@ -177,8 +177,11 @@ def test_hessian_luksan17ls_pattern(n):
     contraction with constant 4-vector, outer product reconstruction.
     Forces 3D BE chain (V, 4, s) and exercises the 1D-M
     `_be_dot_closure_matrix` path (closure 4-vector dotted with BE
-    structural axis). Regression for previous densification at the
-    `dot_general(closure_1D, BE_3D)` step.
+    structural axis), then `mul` of `BE(batch=(1,), out=s, k=4) ×
+    closure(1, 4, 1)` which expands the size-1 batch axis to 4 with
+    the scalar broadcast across the out axis (mul rule's batch-expand
+    path with `scale.shape[-1]==1`). LUKSAN17LS isolated min:
+    134µs → 41µs.
     """
     def f(y):
         s = (y.size - 3) // 2

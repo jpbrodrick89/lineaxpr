@@ -86,10 +86,16 @@ def _mul_rule(invals, traced, n, **params):
     if (isinstance(traced_op, BEllpack)
             and hasattr(scale, "shape")
             and len(scale.shape) == len(traced_var_shape)
-            and all(s == t or t == 1 for s, t in
+            and all(s == t or s == 1 or t == 1 for s, t in
                     zip(scale.shape, traced_var_shape))
-            and scale.shape[-1] == traced_var_shape[-1]):
-        new_batch = scale.shape[:-1]
+            and scale.shape[-1] in (1, traced_var_shape[-1])):
+        # Out-axis broadcast (scale.shape[-1] == 1, BE.out > 1) is the
+        # LUKSAN17LS case: closure broadcasts a per-batch scalar across
+        # the entire out axis. Otherwise scale.shape[-1] matches BE's
+        # out_size and the mul is a per-row scale.
+        new_batch = tuple(
+            max(s, t) for s, t in zip(scale.shape[:-1], traced_var_shape[:-1])
+        )
         scale_arr = jnp.asarray(scale)
         if traced_op.k == 1:
             new_values = scale_arr * traced_op.data
