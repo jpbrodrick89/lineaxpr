@@ -113,6 +113,25 @@ def test_jacrev_take_indices():
 
 
 @pytest.mark.parametrize("n", [11, 31, 51])
+def test_hessian_stack_squeeze_pattern(n):
+    """Stack of strided slices + element-wise nonlinearity + indexing.
+    Indexing `x_q[i]` produces `BE_T(V, 1, s)` (size-1 batch axis); the
+    follow-up squeeze removes that axis. Without the size-1-batch
+    structural squeeze path, this densifies and the chain becomes 6×
+    slower than main on n=100.
+    """
+    def f(y):
+        s = (y.size - 3) // 2
+        x_q = jnp.stack([y[i : i + 2 * s : 2] for i in range(4)])
+        return jnp.sum(jnp.sin(x_q[0]) * x_q[1] + jnp.sin(x_q[2]) * x_q[3])
+
+    y = jnp.arange(1.0, n + 1.0, dtype=jnp.float64)
+    ref = jax.hessian(f)(y)
+    ours = lineaxpr.hessian(f)(y)
+    np.testing.assert_allclose(np.asarray(ours), np.asarray(ref), atol=1e-10)
+
+
+@pytest.mark.parametrize("n", [11, 31, 51])
 def test_hessian_luksan17ls_pattern(n):
     """LUKSAN17LS-class chain: stack of strided slices, sin/cos,
     contraction with constant 4-vector, outer product reconstruction.

@@ -1226,6 +1226,59 @@ def _(op, *, n, **params):
                 in_cols=tuple(new_in_cols), data=new_values,
                 out_size=B, in_size=op.in_size,
             )
+    # Squeeze a size-1 batch axis (LUKSAN17LS-class: stack-of-windows
+    # produces BE_T(V, 1, s) k=1 from `slice(BE_T(V, 4, s), batch_dim=1)`,
+    # then `squeeze` removes the size-1 batch axis to reach a 2D BE
+    # with batch=()). Reshape data + in_cols to drop the batch axis.
+    # Works for any squeezable batch axis (i.e. size-1).
+    if (op.n_batch >= 1
+            and len(dimensions) == 1
+            and isinstance(dimensions[0], int)):
+        # Translate JAXPR dim to op's batch-axis index.
+        d = int(dimensions[0])
+        # T=True: shape (V, *batch, out). Batch axes are 1..n_batch.
+        # T=False: shape (*batch, out, V). Batch axes are 0..n_batch-1.
+        batch_axis_in_shape = (d - 1) if op.transposed else d
+        if (0 <= batch_axis_in_shape < op.n_batch
+                and op.batch_shape[batch_axis_in_shape] == 1):
+            new_batch = (op.batch_shape[:batch_axis_in_shape]
+                         + op.batch_shape[batch_axis_in_shape + 1:])
+            # Drop the size-1 axis from data. data shape is
+            # (*batch, nrows, [k]); the squeezed axis is at
+            # position `batch_axis_in_shape` of data.
+            data_axis = batch_axis_in_shape
+            new_data = jnp.squeeze(op.data, axis=data_axis)
+            new_in_cols: list[ColArr] = []
+            ok = True
+            for c in op.in_cols:
+                if isinstance(c, slice):
+                    new_in_cols.append(c)  # pyrefly: ignore [bad-argument-type]
+                elif isinstance(c, np.ndarray):
+                    if c.ndim == 1:
+                        new_in_cols.append(c)
+                    elif c.ndim == op.n_batch + 1:
+                        # Per-batch cols (*batch, nrows). Drop the size-1
+                        # axis at `batch_axis_in_shape`.
+                        new_in_cols.append(np.squeeze(c, axis=batch_axis_in_shape))
+                    else:
+                        ok = False; break
+                elif hasattr(c, "ndim"):
+                    if c.ndim == 1:
+                        new_in_cols.append(c)
+                    elif c.ndim == op.n_batch + 1:
+                        new_in_cols.append(jnp.squeeze(c, axis=batch_axis_in_shape))
+                    else:
+                        ok = False; break
+                else:
+                    ok = False; break
+            if ok:
+                return BEllpack(
+                    start_row=op.start_row, end_row=op.end_row,
+                    in_cols=tuple(new_in_cols), data=new_data,
+                    out_size=op.out_size, in_size=op.in_size,
+                    batch_shape=new_batch,
+                    transposed=op.transposed,
+                )
     # Densify (sparse → (out_size, in_size)) then squeeze.
     return lax.squeeze(op.todense(), dimensions)
 
