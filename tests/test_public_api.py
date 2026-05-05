@@ -94,6 +94,24 @@ def test_jacrev_jnp_diff_matches_jax(n):
     np.testing.assert_allclose(np.asarray(ours), np.asarray(ref), atol=1e-12)
 
 
+def test_jacrev_take_indices():
+    """jacrev of `x[indices]` exercises scatter-add(ConstantDiagonal)
+    in the transposed jaxpr — the Identity seed flows through transpose
+    unchanged before reaching scatter-add. Regression for a missing
+    `scatter_add_op.register(ConstantDiagonal)` dispatch.
+    """
+    indices = jnp.array([0, 1, 2])
+
+    def f(x):
+        return x[indices]
+
+    y = jnp.arange(5, dtype=jnp.float64) + 1
+    ref = jax.jacrev(f)(y)
+    ours = lineaxpr.jacrev(f)(y)
+    assert ours.shape == ref.shape == (3, 5)
+    np.testing.assert_allclose(np.asarray(ours), np.asarray(ref), atol=1e-12)
+
+
 @pytest.mark.parametrize("n", [8, 32])
 def test_jacfwd_jacrev_agree(n):
     """Matrix should be identical regardless of fwd vs rev."""

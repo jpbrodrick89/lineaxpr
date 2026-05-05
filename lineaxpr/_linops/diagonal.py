@@ -22,6 +22,7 @@ from .base import (
     rev_op,
     scale_per_out_row,
     scale_scalar,
+    scatter_add_op,
     slice_op,
     split_op,
     squeeze_op,
@@ -622,3 +623,18 @@ def _(op, *, n, start_indices, **params):
 @pad_op.register(Diagonal)
 def _(op, *, n, padding_value, **params) -> jax.Array:
     return lax.pad(op.todense(), padding_value, **params)
+
+
+@scatter_add_op.register(ConstantDiagonal) # pyrefly: ignore [bad-argument-type]
+@scatter_add_op.register(Diagonal) # pyrefly: ignore [bad-argument-type]
+def _(updates, *, n, operand, scatter_indices, **params):
+    # CD/Diagonal as scatter updates is rare — typically the seed
+    # Identity (= ConstantDiagonal) flows through transpose unchanged
+    # before reaching scatter-add in jacrev/jacfwd of indexing
+    # primitives (e.g. `f(x) = x[indices]`). Densify and delegate to
+    # the dense scatter_add path; the operand is small enough for
+    # this not to matter (size n*n with n = jacrev output size).
+    return scatter_add_op(
+        updates.todense(), n=n, operand=operand,
+        scatter_indices=scatter_indices, **params,
+    )
