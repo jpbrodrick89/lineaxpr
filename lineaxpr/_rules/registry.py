@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Callable
 
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax._src.lax import slicing as _slicing
 from jax.experimental import sparse
@@ -374,16 +375,18 @@ def _transpose_rule(invals, traced, n, **params):
     # 2D BCOO (1, 0) transpose: hand-rolled column swap of indices.
     # JAX's `bcoo.transpose` emits a gather for the column permute; for
     # the simple 2D V-axis-boundary swap (final eqn of phase-b's
-    # vmap(out_axes=-1) jaxpr) the cheaper form is a slice+concat on
-    # the (nse, 2) index array. Saves a `gather + transpose` HLO pair
-    # — measurable win on DIXMAANE1-class chains where the final BCOO
-    # transpose is real data motion.
+    # vmap(out_axes=-1) jaxpr) the cheaper form is `jnp.flip` along
+    # axis 1 of the (nse, 2) index array — single HLO op vs JAX's
+    # gather + transpose. If indices are still numpy at trace time we
+    # do the swap statically.
     if (isinstance(op, sparse.BCOO) and perm == (1, 0)
             and op.ndim == 2 and op.n_batch == 0 and op.n_dense == 0):
-        new_indices = jnp.concatenate(
-            [op.indices[:, 1:2], op.indices[:, 0:1]], axis=1)
+        if isinstance(op.indices, np.ndarray):
+            new_indices = op.indices[:, ::-1].copy()
+        else:
+            new_indices = jnp.flip(op.indices, axis=1)
         return sparse.BCOO(
-            (op.data, new_indices),
+            (op.data, new_indices),  # pyrefly: ignore [bad-argument-type]
             shape=(op.shape[1], op.shape[0]),
         )
 

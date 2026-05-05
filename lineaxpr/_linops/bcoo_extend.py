@@ -319,14 +319,24 @@ def _(op: sparse.BCOO, *, n, **params):
 
 
 def _bcoo_concat(bcoo_vals, shape):
-    """Concatenate a list of BCOO matrices by stacking their (data, indices)."""
+    """Concatenate a list of BCOO matrices by stacking their (data, indices).
+
+    Data and indices tracked separately — under jit, data is always a
+    Tracer but indices may still be static numpy (BE→BCOO conversion
+    preserves static cols). Concatenating np indices with `np.concatenate`
+    keeps them static through the BCOO; this lets downstream rules
+    (e.g. `_transpose_rule`'s 2D BCOO column swap) operate at trace
+    time on numpy and avoids a runtime gather/transpose kernel.
+    """
     all_data = [b.data for b in bcoo_vals]
     all_indices = [b.indices for b in bcoo_vals]
-    if all(isinstance(b.data, np.ndarray) for b in bcoo_vals):
+    if all(isinstance(d, np.ndarray) for d in all_data):
         cat_data = np.concatenate(all_data, axis=-1)
-        cat_indices = np.concatenate(all_indices, axis=-2)
     else:
         cat_data = jnp.concatenate(all_data, axis=-1)
+    if all(isinstance(i, np.ndarray) for i in all_indices):
+        cat_indices = np.concatenate(all_indices, axis=-2)
+    else:
         cat_indices = jnp.concatenate(all_indices, axis=-2)
     # pyrefly: ignore [bad-argument-type]
     return sparse.BCOO((cat_data, cat_indices), shape=shape,
