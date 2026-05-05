@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental import sparse
 from jax.extend import core
@@ -267,8 +268,24 @@ def materialize(linear_fn, primal, format: str = "dense"):
     # natural output equals dense vmap, so `sparsify` matches
     # `vmap(lin, in_ax, out_ax)(seed_dense)` for any vmap config.
     linop = sparsify(jax.vmap(linear_fn, in_axes=-1, out_axes=-1))(seed)
+    # Scalar `linear_fn` (e.g. `jacfwd` of a scalar function): the
+    # post-vmap output is 1D `(n,)` but our walker may produce a 2D
+    # LinOp with shape `(n, 1)` (BE can't be 1D — min ndim is
+    # `n_sparse=2`). When `len(linop.shape) > len(expected_shape)`
+    # AND the extra axes are size-1, reshape to the expected shape.
+    expected_shape = jax.eval_shape(
+        jax.vmap(linear_fn, in_axes=-1, out_axes=-1),
+        jax.ShapeDtypeStruct((n, n), primal.dtype)).shape
+    def _match(out):
+        sh = tuple(out.shape)
+        if sh == expected_shape:
+            return out
+        if int(np.prod(sh)) != int(np.prod(expected_shape)):
+            return out
+        return out.reshape(expected_shape)
     if format == "dense":
-        return linop.todense() if isinstance(linop, LinOpProtocol) else linop
+        out = linop.todense() if isinstance(linop, LinOpProtocol) else linop
+        return _match(out)
     bcoo = linop.to_bcoo() if hasattr(linop, 'to_bcoo') else linop
     # Smart-densify at output: at `nse >= prod(shape)` the BCOO stores
     # at least as many float values as dense AND carries 2·nse index
@@ -280,8 +297,8 @@ def materialize(linear_fn, primal, format: str = "dense"):
         for s in bcoo.shape:
             total *= int(s)
         if bcoo.nse >= total:
-            return bcoo.todense()
-    return bcoo
+            return _match(bcoo.todense())
+    return _match(bcoo)
 
 
 # -------------------------- jax-like public API --------------------------

@@ -72,6 +72,24 @@ def test_hessian_format_kwarg_equivalent_to_prefixed():
 # --------------------------- jacfwd / jacrev ------------------------------
 
 
+@pytest.mark.parametrize("n", [10, 32])
+def test_jacfwd_scalar_output_returns_1d(n):
+    """jacfwd of a scalar function = gradient. Output should be 1D `(n,)`,
+    not `(n, 1)`. The walker may produce a 2D BE LinOp (BE's min ndim is
+    2); the materialize boundary squeezes to match the JAXPR aval shape.
+    """
+    def f(y):
+        s = (y.size - 3) // 2
+        x_q = jnp.stack([y[i : i + 2 * s : 2] for i in range(4)])
+        return jnp.sin(x_q).sum()
+
+    y = jnp.arange(1.0, n + 1.0, dtype=jnp.float64)
+    ref = jax.jacfwd(f)(y)
+    ours = lineaxpr.jacfwd(f)(y)
+    assert ours.shape == ref.shape == (n,)
+    np.testing.assert_allclose(np.asarray(ours), np.asarray(ref), atol=1e-12)
+
+
 @pytest.mark.parametrize("n", [5, 32])
 def test_jacfwd_jnp_diff_matches_jax(n):
     """jnp.diff is R^n -> R^{n-1}, non-square."""
