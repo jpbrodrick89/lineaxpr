@@ -134,6 +134,67 @@ def _be_dot_closure_matrix(be: BEllpack, M, c_be: int, c_M: int,
     return out_be
 
 
+def _be_outer_product_vector(be: BEllpack, M):
+    """Structural `BE × M(M_free,)` outer product (no contraction).
+
+    For traced_is_first=True: output JAXPR aval = `(in, *batch, out, M_free)`
+    (for T=True) or `(*batch, out, in, M_free)` (for T=False). The
+    structural representation absorbs M_free as a new trailing batch
+    axis — old `out_size` becomes the second-to-last new batch dim,
+    and `M_free` becomes the new `out_size`. Cols broadcast across
+    M_free unchanged; data scales by `cl[m]` per M_free index.
+
+    Sparsity check: per-(*new_batch) NSE = `nrows * k = old_NSE` (unchanged).
+    Total NSE = `M_free * old_total_NSE`. Dense size = `M_free * old_dense`.
+    Sparsity ratio preserved.
+    """
+    M_free = int(M.shape[0])
+    K = be.k
+    # New batch_shape adds old_out as a new batch axis.
+    new_batch = be.batch_shape + (be.out_size,)
+    new_out = M_free
+
+    # Data: (*old_batch, old_out, [k]) → (*old_batch, old_out, M_free, [k])
+    # Scaled by cl[m].
+    if K == 1:
+        # be.data shape (*old_batch, old_out)
+        # new shape (*new_batch, new_out) = (*old_batch, old_out, M_free)
+        new_data = be.data[..., None] * M
+    else:
+        # be.data shape (*old_batch, old_out, k)
+        # new shape (*new_batch, new_out, k) = (*old_batch, old_out, M_free, k)
+        # Insert M_free axis between old_out and k.
+        new_data = be.data[..., None, :] * M[:, None]
+
+    # Cols: each band's cols broadcast across the new M_free dim.
+    # Shape goes from (*old_batch, old_out) → (*new_batch, new_nrows) =
+    # (*old_batch, old_out, M_free). Col value independent of M_free.
+    new_in_cols: list = []
+    for c in be.in_cols:
+        if isinstance(c, slice):
+            arr = np.arange(c.start or 0,
+                            c.stop or be.out_size,
+                            c.step or 1)
+            new_in_cols.append(
+                np.broadcast_to(arr[..., None], arr.shape + (M_free,)))
+        elif isinstance(c, np.ndarray):
+            # Either 1D `(old_out,)` or per-batch `(*old_batch, old_out)`.
+            new_in_cols.append(
+                np.broadcast_to(c[..., None], c.shape + (M_free,)))
+        elif hasattr(c, "ndim"):
+            new_in_cols.append(
+                jnp.broadcast_to(c[..., None], c.shape + (M_free,)))
+        else:
+            return None  # unhandled col type
+    return BEllpack(
+        start_row=0, end_row=new_out,
+        in_cols=tuple(new_in_cols), data=new_data,
+        out_size=new_out, in_size=be.in_size,
+        batch_shape=new_batch,
+        transposed=be.transposed,
+    )
+
+
 def _dot_general_rule(invals, traced, n, **params):
     x, y = invals
     tx, ty = traced
@@ -154,9 +215,23 @@ def _dot_general_rule(invals, traced, n, **params):
         if isinstance(traced_op, ConstantDiagonal):
             return ConstantDiagonal(traced_op.n, M * traced_op.data)
         return M * traced_op
-    # Outer product (no contraction): fall through to the dense
-    # `lax.dot_general` path below — it places V correctly per the
-    # rewritten dnums, regardless of V position in `traced_op`.
+    # Outer product (no contraction): structurally `BE × M_free → BE`
+    # with M's free axes added as new batch dims. Sparsity ratio
+    # preserved (NSE × prod(M.shape), DENSE × prod(M.shape) — same
+    # ratio), so no NSE blow-up beyond dense and no dedup needed.
+    # Targets the LUKSAN17LS chain's second dot_general (outer
+    # product reconstructing q-axis after a contracted first
+    # dot_general). Keeping this structural avoids a 19K-element
+    # XLA layout-swap copy that dominated the dense fallback path.
+    if (len(c_tr) == 0 and len(c_M) == 0
+            and isinstance(traced_op, BEllpack)
+            and M.ndim == 1 and traced_is_first
+            and traced_op.start_row == 0
+            and traced_op.end_row == traced_op.out_size
+            and traced_op.v_axis is None):
+        be_result = _be_outer_product_vector(traced_op, M)
+        if be_result is not None:
+            return be_result
 
     if isinstance(traced_op, ConstantDiagonal):
         remaining = [a for a in range(M.ndim) if a not in c_M]

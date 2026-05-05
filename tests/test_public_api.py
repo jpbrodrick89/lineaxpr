@@ -150,6 +150,28 @@ def test_hessian_stack_squeeze_pattern(n):
 
 
 @pytest.mark.parametrize("n", [11, 31, 51])
+def test_hessian_outer_product_structural(n):
+    """LUKSAN17LS-class outer-product chain. The second `dot_general`
+    after `_be_dot_closure_matrix` is a no-contract outer product
+    `BE_T(V, s) k=K ⊗ cl(M_free,)`. Structural path keeps BE alive
+    (M_free becomes a new batch axis), avoiding a 19K-element XLA
+    layout-swap copy on the (V, M_free, s) dense tensor.
+
+    MWE bench at n=100: 90µs → 26µs (matched main).
+    """
+    def f(y):
+        s = (y.size - 3) // 2
+        x_q = jnp.stack([y[i : i + 2 * s : 2] for i in range(4)])
+        a = jnp.array([1., 2., 3., 4.], dtype=y.dtype)
+        return jnp.sum((a @ jnp.sin(x_q)) ** 2)
+
+    y = jnp.arange(1.0, n + 1.0, dtype=jnp.float64)
+    ref = jax.hessian(f)(y)
+    ours = lineaxpr.hessian(f)(y)
+    np.testing.assert_allclose(np.asarray(ours), np.asarray(ref), atol=1e-10)
+
+
+@pytest.mark.parametrize("n", [11, 31, 51])
 def test_hessian_luksan17ls_pattern(n):
     """LUKSAN17LS-class chain: stack of strided slices, sin/cos,
     contraction with constant 4-vector, outer product reconstruction.

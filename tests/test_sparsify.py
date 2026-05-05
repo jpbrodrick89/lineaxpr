@@ -226,6 +226,57 @@ def test_add_rule_absorbs_constant_diagonal_into_ellpack():
     np.testing.assert_allclose(np.asarray(result.todense()), expected)
 
 
+# ----------------------- structural outer product -----------------------
+
+
+def test_be_outer_product_vector_structural():
+    """`_be_outer_product_vector(BE, M_free)` keeps the result a
+    BEllpack whose old `out_size` becomes a new batch axis and whose
+    new `out_size = M_free`. Per-(*new_batch) NSE is unchanged
+    (`nrows * k`); sparsity ratio is preserved. Regression guard for
+    the LUKSAN17LS-class second-`dot_general` densification.
+    """
+    from lineaxpr._linops import BEllpack
+    from lineaxpr._rules.multilinear import _be_outer_product_vector
+
+    # k=1 BE (Identity-like), no batch.
+    be = BEllpack(
+        start_row=0, end_row=4,
+        in_cols=(np.arange(4),),
+        data=jnp.arange(4.0) + 1,
+        out_size=4, in_size=4,
+        batch_shape=(),
+        transposed=False,
+    )
+    M = jnp.array([10.0, 20.0, 30.0])
+    out = _be_outer_product_vector(be, M)
+    assert isinstance(out, BEllpack)
+    assert out.out_size == 3                  # M_free becomes new out_size
+    assert out.in_size == 4                   # in_size unchanged
+    assert out.batch_shape == (4,)            # old out_size becomes batch axis
+    assert out.k == 1                         # k unchanged → no NSE blow-up
+    assert out.transposed is False
+    # Per-(batch) NSE = nrows * k = 3 * 1 = 3; total NSE = 4 * 3 = 12.
+    # Dense size = 4 * 3 * 4 = 48; sparsity ratio = 12/48 = 0.25 (matches
+    # the 1/4 ratio of the original 4×4 Identity-like BE).
+
+    # k=2 BE with batch — exercises the data[..., None, :] * M[:, None] branch.
+    be2 = BEllpack(
+        start_row=0, end_row=3,
+        in_cols=(np.arange(3), np.arange(1, 4)),
+        data=jnp.ones((2, 3, 2)),  # (batch=2, nrows=3, k=2)
+        out_size=3, in_size=4,
+        batch_shape=(2,),
+        transposed=False,
+    )
+    out2 = _be_outer_product_vector(be2, M)
+    assert isinstance(out2, BEllpack)
+    assert out2.out_size == 3
+    assert out2.in_size == 4
+    assert out2.batch_shape == (2, 3)         # old batch (2,) + old out_size 3
+    assert out2.k == 2
+
+
 def test_seed_dtype_flows_to_trace():
     """The trace placeholder should use the seed's aval dtype."""
     captured = {}
