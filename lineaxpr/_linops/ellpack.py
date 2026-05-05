@@ -206,9 +206,21 @@ class BEllpack:
             static_ok = False
         rows_nk = np.broadcast_to(rows_1d[:, None], (self.nrows, k))
         if static_ok:
-            idx = ((cols_nk, rows_nk) if self.transposed
-                   else (rows_nk, cols_nk))
-            return dense.at[idx].add(self.data)
+            # Pre-flatten + pre-stack the (col, row) pairs into a single
+            # `(nrows*k, 2)` static np array, then use raw `lax.scatter`-
+            # style fancy indexing. This forces XLA to bake the index
+            # array as a single constant rather than emitting a runtime
+            # `concatenate` of two parameter arrays — saves the 192-elt
+            # concat HLO op for batched-stack-of-slices chains
+            # (LUKSAN17LS-class).
+            cols_flat = cols_nk.reshape(-1)
+            rows_flat = rows_nk.reshape(-1)
+            data_flat = self.data.reshape(-1) if k == 1 else self.data.reshape(-1)
+            # Note: data is in (nrows, k) layout — flatten matches
+            # cols_nk's flatten (row-major over nrows then k).
+            if self.transposed:
+                return dense.at[cols_flat, rows_flat].add(data_flat)
+            return dense.at[rows_flat, cols_flat].add(data_flat)
         mask = cols_nk >= 0
         safe_cols = jnp.where(mask, cols_nk, 0)
         safe_vals = jnp.where(mask, self.data, jnp.zeros((), self.dtype))
@@ -573,29 +585,49 @@ def _bcoo_to_fully_sparse(bcoo: sparse.BCOO) -> sparse.BCOO:
         batch_axes = ()
 
     # Broadcast each batch-axis index to (batch_size, nse_per_batch).
-    new_batch_indices = jnp.stack(
-        [
-            jnp.broadcast_to(
-                jnp.asarray(idx)[:, None], (batch_size, nse_per_batch),
+    # Build with numpy when possible — keeps indices static at trace
+    # time so XLA constant-folds the BCOO index array (no runtime
+    # concat). Falls through to jnp only if `bcoo.indices` is traced.
+    indices_static = isinstance(bcoo.indices, np.ndarray)
+    if batch_axes:
+        if indices_static:
+            new_batch_indices = np.stack(
+                [np.broadcast_to(idx[:, None], (batch_size, nse_per_batch))
+                 for idx in batch_axes],
+                axis=-1,
             )
-            for idx in batch_axes
-        ],
-        axis=-1,
-    ) if batch_axes else jnp.zeros(
-        (batch_size, nse_per_batch, 0), dtype=bcoo.indices.dtype,
-    )
+        else:
+            new_batch_indices = jnp.stack(
+                [jnp.broadcast_to(jnp.asarray(idx)[:, None],
+                                  (batch_size, nse_per_batch))
+                 for idx in batch_axes],
+                axis=-1,
+            )
+    else:
+        zero_shape = (batch_size, nse_per_batch, 0)
+        new_batch_indices = (np.zeros(zero_shape, dtype=bcoo.indices.dtype)
+                             if indices_static
+                             else jnp.zeros(zero_shape,
+                                            dtype=bcoo.indices.dtype))
 
     # Flatten the original sparse indices to (batch_size,
     # nse_per_batch, n_sparse).
     flat_sparse = bcoo.indices.reshape(batch_size, nse_per_batch, -1)
-    new_indices = jnp.concatenate(
-        [new_batch_indices.astype(flat_sparse.dtype), flat_sparse],
-        axis=-1,
-    ).reshape(batch_size * nse_per_batch, -1)
+    if indices_static and isinstance(flat_sparse, np.ndarray):
+        new_indices = np.concatenate(
+            [new_batch_indices.astype(flat_sparse.dtype), flat_sparse],
+            axis=-1,
+        ).reshape(batch_size * nse_per_batch, -1)
+    else:
+        new_indices = jnp.concatenate(
+            [jnp.asarray(new_batch_indices).astype(flat_sparse.dtype),
+             flat_sparse],
+            axis=-1,
+        ).reshape(batch_size * nse_per_batch, -1)
     new_data = bcoo.data.reshape(batch_size * nse_per_batch)
 
     return sparse.BCOO(
-        (new_data, new_indices),
+        (new_data, new_indices),  # pyrefly: ignore [bad-argument-type]
         shape=bcoo.shape,
         indices_sorted=False, unique_indices=False,
     )
@@ -802,11 +834,63 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
     if e.n_batch == 0:
         return _ellpack_to_bcoo(e)
     if e.transposed:
-        # Mirror `_ellpack_to_bcoo`'s flag handling: build the
-        # canonical-layout BCOO at shape `(*batch, out, in)`, then
-        # rotate to the LOGICAL `(in, *batch, out)` shape. The rotate
-        # crosses the batch/sparse boundary so the result is always
-        # a fully-sparse (n_batch=0) BCOO when batched.
+        # Direct fast path for static all-np cols: build the V-at-0
+        # fully-sparse BCOO indices directly in numpy. Avoids the
+        # `canonical-BCOO → rotate` round-trip whose intermediate
+        # BCOO coerces np indices to traced (under jit), which then
+        # forces a runtime `concatenate` of indices in HLO. With
+        # static np indices the whole BCOO indices array becomes a
+        # baked HLO constant — matches main's behaviour.
+        all_static_T = all(isinstance(c, np.ndarray) for c in e.in_cols)
+        if all_static_T:
+            B = e.batch_shape
+            nrows_T = e.end_row - e.start_row
+            k = e.k
+            rows_1d = np.arange(e.start_row, e.end_row)
+            # Broadcast each band's cols to (*B, nrows) and stack
+            # band-major into (*B, nrows*k).
+            per_band_full = [
+                np.broadcast_to(c, B + (nrows_T,)) if c.ndim == 1 else c
+                for c in e.in_cols
+            ]
+            cols_bb = np.concatenate(per_band_full, axis=-1)
+            rows_bb = np.broadcast_to(
+                np.concatenate([rows_1d] * k) if k > 1 else rows_1d,
+                B + (nrows_T * k,),
+            )
+            sentinel_mask = cols_bb < 0
+            safe_cols = np.where(sentinel_mask, 0, cols_bb)
+            # Per-batch indices via meshgrid.
+            nb = len(B)
+            batch_grids = np.meshgrid(
+                *[np.arange(d) for d in B],
+                np.arange(nrows_T * k), indexing="ij",
+            )
+            batch_idx_arrays = batch_grids[:-1]  # (*B, nrows*k) per batch axis
+            # Assemble (*B, nrows*k, 1+nb+1) indices: (col, *batch, row).
+            # Then flatten to (nse, n_dims). Stays np.ndarray throughout.
+            cols_idx = safe_cols
+            row_idx = rows_bb
+            stacks = [cols_idx] + list(batch_idx_arrays) + [row_idx]
+            indices_nd = np.stack(stacks, axis=-1)  # (*B, nrows*k, 2+nb)
+            nse_total = int(np.prod(B)) * nrows_T * k
+            indices = indices_nd.reshape(nse_total, 2 + nb)
+            # Values band-major to match cols.
+            if k == 1:
+                vals_bb = e.data
+            else:
+                vals_bb = jnp.moveaxis(e.data, -1, nb).reshape(
+                    B + (nrows_T * k,)
+                )
+            safe_vals = jnp.where(
+                sentinel_mask, jnp.zeros((), e.dtype), vals_bb,
+            ).reshape(nse_total)
+            return sparse.BCOO(
+                (safe_vals, indices),  # pyrefly: ignore [bad-argument-type]
+                shape=(e.in_size,) + B + (e.out_size,),
+                indices_sorted=False, unique_indices=False,
+            )
+        # Fallback: canonical-BCOO + rotate (traced indices).
         canonical = replace_slots(e, transposed=False)
         bcoo = _ellpack_to_bcoo_batched(canonical)
         return _bcoo_rotate_in_to_front(bcoo, n_batch=len(B := e.batch_shape))
@@ -861,14 +945,13 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
                     B + (nrows * k,)
                 )
             safe_vals = jnp.where(
-                jnp.asarray(sentinel_mask),
-                jnp.zeros((), e.dtype), vals_bb,
+                sentinel_mask, jnp.zeros((), e.dtype), vals_bb,
             )
-            indices = jnp.stack(
-                [jnp.asarray(rows_bb), jnp.asarray(safe_cols)], axis=-1,
-            )
+            # Indices stay np: keeps them static at trace time so XLA
+            # constant-folds (no runtime index concatenate).
+            indices = np.stack([rows_bb, safe_cols], axis=-1)
             return sparse.BCOO(
-                (safe_vals, indices),
+                (safe_vals, indices),  # pyrefly: ignore [bad-argument-type]
                 shape=B + (e.out_size, e.in_size),
                 indices_sorted=False, unique_indices=False,
             )
@@ -895,15 +978,13 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
             vals_bb, jnp.asarray(keep), axis=-1,
         )
         safe_vals = jnp.where(
-            jnp.asarray(residual_mask),
-            jnp.zeros((), e.dtype), vals_pruned,
+            residual_mask, jnp.zeros((), e.dtype), vals_pruned,
         )
-        indices = jnp.stack(
-            [jnp.asarray(rows_pruned), jnp.asarray(safe_cols_pruned)],
-            axis=-1,
-        )
+        # Indices stay np: keeps them static at trace time so XLA
+        # constant-folds (no runtime index concatenate).
+        indices = np.stack([rows_pruned, safe_cols_pruned], axis=-1)
         return sparse.BCOO(
-            (safe_vals, indices),
+            (safe_vals, indices),  # pyrefly: ignore [bad-argument-type]
             shape=B + (e.out_size, e.in_size),
             indices_sorted=False, unique_indices=False,
         )
