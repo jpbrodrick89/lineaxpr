@@ -371,6 +371,22 @@ def _transpose_rule(invals, traced, n, **params):
                 )
             return structural
 
+    # 2D BCOO (1, 0) transpose: hand-rolled column swap of indices.
+    # JAX's `bcoo.transpose` emits a gather for the column permute; for
+    # the simple 2D V-axis-boundary swap (final eqn of phase-b's
+    # vmap(out_axes=-1) jaxpr) the cheaper form is a slice+concat on
+    # the (nse, 2) index array. Saves a `gather + transpose` HLO pair
+    # — measurable win on DIXMAANE1-class chains where the final BCOO
+    # transpose is real data motion.
+    if (isinstance(op, sparse.BCOO) and perm == (1, 0)
+            and op.ndim == 2 and op.n_batch == 0 and op.n_dense == 0):
+        new_indices = jnp.concatenate(
+            [op.indices[:, 1:2], op.indices[:, 0:1]], axis=1)
+        return sparse.BCOO(
+            (op.data, new_indices),
+            shape=(op.shape[1], op.shape[0]),
+        )
+
     # Fall back: BCOO / dense / unsupported BE perm.
     try:
         return op.transpose(perm)
