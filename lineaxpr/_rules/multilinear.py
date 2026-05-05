@@ -31,9 +31,13 @@ def _resolve_full(c, nrows, batch_shape):
 
 def _be_dot_closure_matrix(be: BEllpack, M, c_be: int, c_M: int,
                            traced_is_first: bool):
-    """Structural `BEllpack ⊗ closure_matrix` contract. Returns `None`
-    when dense would be no larger (gate `k_old * A >= in_size`), or
-    when the contract is on an earlier-batch axis (unsupported — would
+    """Structural `BEllpack ⊗ closure_(matrix|vector)` contract.
+
+    Handles `M.ndim` in `{1, 2}`. For 1D M the contract collapses
+    BE's `c_be` batch axis without introducing a new free dim — output
+    has one fewer structural axis. Returns `None` when dense would be
+    no larger (gate `k_old * A >= in_size`), or when the contract axis
+    isn't on the trailing batch / out_size axis (unsupported — would
     require reshuffling every per-band col tensor).
 
     Band enumeration (β, a) flattens to `β * A + a`; the einsum output
@@ -49,27 +53,54 @@ def _be_dot_closure_matrix(be: BEllpack, M, c_be: int, c_M: int,
     if A != M.shape[c_M] or k_old * A >= in_size:
         return None
 
-    B = M.shape[1 - c_M]
-    M_AB = M if c_M == 0 else M.T
-    new_aval = aval_shape[:c_be] + aval_shape[c_be + 1:] + (B,)
-    new_batch, new_out = new_aval[:-1], new_aval[-1]
+    M_is_vector = M.ndim == 1
+    if M_is_vector:
+        # 1D M: no free dim. Output structural shape is BE's aval with
+        # the c_be axis removed.
+        new_aval = aval_shape[:c_be] + aval_shape[c_be + 1:]
+        # `new_out` is the trailing axis of the post-contract aval; the
+        # remaining axes form `new_batch`. When `c_be == n_batch` (the
+        # `out_size` axis) and this is a vector contract that fully
+        # consumes out_size, the output BE collapses to a 1D linear
+        # form (out_size becomes 1 — handled by the structural rule
+        # caller via squeeze if needed). For our coverage here the
+        # contract is on a batch axis (`c_be < n_batch`), keeping
+        # `new_out = be.out_size` unchanged.
+        new_batch, new_out = new_aval[:-1], (new_aval[-1] if new_aval else 1)
+    else:
+        B = M.shape[1 - c_M]
+        new_aval = aval_shape[:c_be] + aval_shape[c_be + 1:] + (B,)
+        new_batch, new_out = new_aval[:-1], new_aval[-1]
+    M_for_einsum = (M if (M_is_vector or c_M == 0) else M.T)
 
+    # 2D M: append a trailing size-1 axis (for M's free dim B) before
+    # broadcasting to new_aval (= *new_batch, B). 1D M has no free dim,
+    # so the take result already matches new_aval directly.
+    def _band_col(c_full, a):
+        taken = c_full.take(a, axis=c_be)
+        if not M_is_vector:
+            taken = taken[..., None]
+        return _bcast(taken, new_aval)
     new_in_cols = tuple(
-        _bcast(c_full.take(a, axis=c_be)[..., None], new_aval)
+        _band_col(c_full, a)
         for c_full in (_resolve_full(c, be.nrows, be.batch_shape)
                        for c in be.in_cols)
         for a in range(A)
     )
 
     # einsum: one letter per aval axis, K for optional k, J for M's
-    # free axis. Trailing (K, contract) reshape gives the β*A+a layout.
+    # free axis (omitted for 1D M). Trailing (K, contract) reshape
+    # gives the β*A+a layout.
     letters = string.ascii_lowercase[:len(aval_shape)]
     assert len(letters) == len(aval_shape), "aval rank exceeds letter pool"
     ctr = letters[c_be]
     remaining = letters[:c_be] + letters[c_be + 1:]
     k_let = "K" if k_old > 1 else ""
-    eq = f"{letters}{k_let},{ctr}J->{remaining}J{k_let}{ctr}"
-    new_vals = jnp.einsum(eq, be.data, M_AB)
+    if M_is_vector:
+        eq = f"{letters}{k_let},{ctr}->{remaining}{k_let}{ctr}"
+    else:
+        eq = f"{letters}{k_let},{ctr}J->{remaining}J{k_let}{ctr}"
+    new_vals = jnp.einsum(eq, be.data, M_for_einsum)
     if k_old > 1:
         new_vals = new_vals.reshape(new_aval + (k_old * A,))
 
@@ -79,11 +110,12 @@ def _be_dot_closure_matrix(be: BEllpack, M, c_be: int, c_M: int,
         out_size=new_out, in_size=in_size, batch_shape=new_batch,
         transposed=be.transposed,
     )
-    if not traced_is_first:
+    if not traced_is_first and not M_is_vector:
         # dot_general(closure, BE) aval is (*remaining_M, *remaining_BE);
         # BE's out axis is structurally last so we permute batch↔out.
         # Cheap: reorders the in_cols tuple + one values transpose.
-        out_be = out_be.transpose((n_batch,) + tuple(range(n_batch)))
+        # 1D M has no free axis to swap with — skip.
+        out_be = out_be.transpose((len(new_batch),) + tuple(range(len(new_batch))))
     # When V's JAXPR output position is middle, set v_axis to keep the
     # LinOp's `.shape` aligned with the eqn aval. For T=True traced_is_
     # first=False (EIGEN class) V lands at output axis = (M_free_count
@@ -92,7 +124,7 @@ def _be_dot_closure_matrix(be: BEllpack, M, c_be: int, c_M: int,
     be_free = [a for a in range(len(be.shape)) if a != c_be + (1 if be.transposed else 0)]
     if v_in_be in be_free:
         v_pos_in_be_free = be_free.index(v_in_be)
-        m_free_count = M.ndim - 1
+        m_free_count = max(M.ndim - 1, 0)
         v_out_pos = (v_pos_in_be_free if traced_is_first
                      else m_free_count + v_pos_in_be_free)
         out_ndim = len(out_be.shape)
@@ -154,7 +186,7 @@ def _dot_general_rule(invals, traced, n, **params):
     # permutation isn't implemented yet (V would land at the wrong
     # position vs vmap's choice for BE-second dot_general).
     if (isinstance(traced_op, BEllpack)
-            and M.ndim == 2
+            and M.ndim in (1, 2)
             and len(c_tr) == 1 and len(c_M) == 1
             and traced_op.start_row == 0
             and traced_op.end_row == traced_op.out_size

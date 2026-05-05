@@ -112,6 +112,30 @@ def test_jacrev_take_indices():
     np.testing.assert_allclose(np.asarray(ours), np.asarray(ref), atol=1e-12)
 
 
+@pytest.mark.parametrize("n", [11, 31, 51])
+def test_hessian_luksan17ls_pattern(n):
+    """LUKSAN17LS-class chain: stack of strided slices, sin/cos,
+    contraction with constant 4-vector, outer product reconstruction.
+    Forces 3D BE chain (V, 4, s) and exercises the 1D-M
+    `_be_dot_closure_matrix` path (closure 4-vector dotted with BE
+    structural axis). Regression for previous densification at the
+    `dot_general(closure_1D, BE_3D)` step.
+    """
+    def f(y):
+        s = (y.size - 3) // 2
+        x_q = jnp.stack([y[i : i + 2 * s : 2] for i in range(4)])
+        sin_q, cos_q = jnp.sin(x_q), jnp.cos(x_q)
+        a = jnp.array([1., 4., 9., 16.], dtype=y.dtype)
+        b = jnp.array([1., 2., 3., 4.], dtype=y.dtype)
+        eq = -b[:, None] * (a @ sin_q) + (b ** 2)[:, None] * (b @ cos_q)
+        return jnp.sum(eq ** 2)
+
+    y = jnp.arange(1.0, n + 1.0, dtype=jnp.float64)
+    ref = jax.hessian(f)(y)
+    ours = lineaxpr.hessian(f)(y)
+    np.testing.assert_allclose(np.asarray(ours), np.asarray(ref), atol=1e-10)
+
+
 @pytest.mark.parametrize("n", [8, 32])
 def test_jacfwd_jacrev_agree(n):
     """Matrix should be identical regardless of fwd vs rev."""
