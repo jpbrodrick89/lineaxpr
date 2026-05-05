@@ -234,7 +234,7 @@ def sparsify(linear_fn):
 _VALID_FORMATS = ("dense", "bcoo")
 
 
-def materialize(linear_fn, primal, format: str = "dense"):
+def materialize(linear_fn, primal, format: str = "dense", symmetric: bool = False):
     """Materialize the Jacobian matrix of a linear callable.
 
     Args:
@@ -243,36 +243,40 @@ def materialize(linear_fn, primal, format: str = "dense"):
       primal: a shape/dtype witness for the input to `linear_fn`. Only
         `primal.size` and `primal.dtype` are read, so this can be any of:
         a concrete array, a `jax.Array` / `jnp.ndarray`, or a
-        `jax.ShapeDtypeStruct` (matching the convention used by
-        `jax.linear_transpose` / `jax.eval_shape`). Passing a
-        ShapeDtypeStruct is the preferred option when you don't already
-        have a concrete primal on hand.
-      format: one of `"dense"` or `"bcoo"`.
-        - `"dense"` returns a `jnp.ndarray`.
-        - `"bcoo"` returns a `jax.experimental.sparse.BCOO` when the
-          walk preserves structural sparsity, otherwise a dense ndarray
-          (dense fallbacks surface to the caller unchanged).
-
+        `jax.ShapeDtypeStruct`.
+      format: `"dense"` returns a `jnp.ndarray`; `"bcoo"` returns a
+        `jax.experimental.sparse.BCOO` when the walk preserves structural
+        sparsity, otherwise a dense ndarray.
+      symmetric: declare that the matrix is symmetric (e.g. a Hessian).
+        Lets the boundary skip the `bcoo_transpose` primitive on a kept
+        BCOO output (a real `jnp.flip` HLO that doesn't fuse with the
+        index constants). For dense / non-BCOO outputs the boundary
+        transpose is free or fuses, so this flag has no effect there.
+        `hessian(f)` / `bcoo_hessian(f)` set this to True automatically.
     """
     if format not in _VALID_FORMATS:
         raise ValueError(f"format must be one of {_VALID_FORMATS}, got {format!r}")
     n = primal.size if hasattr(primal, "size") else int(jnp.size(primal))
     seed = Identity(n, dtype=primal.dtype)
-    # vmap config is centralised here so callers (sparsify directly)
-    # can supply any vmap configuration via jax.vmap on linear_fn.
-    #
-    # Phase B convention: (in_axes=-1, out_axes=-1). Both batch and
-    # per-sample stacking happen at the last axis, which aligns with
-    # the walker's "in_axis at -1" convention. Rules pass jaxpr params
-    # straight through (no walk-frame translation); the walker's
-    # natural output equals dense vmap, so `sparsify` matches
-    # `vmap(lin, in_ax, out_ax)(seed_dense)` for any vmap config.
-    linop = sparsify(jax.vmap(linear_fn, in_axes=-1, out_axes=-1))(seed)
+    # vmap config: `out_axes=0` produces the natural vmap output in
+    # canonical-but-transposed orientation. The boundary then applies
+    # `.transpose()` to recover the user-facing orientation:
+    # - LinOp / ndarray: `.transpose()` is metadata-flip / fused-copy
+    #   (free or near-free); we always apply it.
+    # - BCOO: `.transpose()` would lower to `jnp.flip` on the (nse, 2)
+    #   integer index array — a real HLO `reverse` that doesn't fuse
+    #   with the rest of the materialize pipeline. When `symmetric=True`
+    #   we skip it (H == H^T); otherwise we apply it.
+    # Choosing `out_axes=0` over `out_axes=-1` doesn't affect the walker
+    # rules (V stays at axis -1 internally throughout the chain) — only
+    # the final orientation differs. See the in-tree benches showing
+    # LUKSAN12LS 26→10µs and DIXMAANE1 28→24µs from skipping
+    # `bcoo_transpose` on the symmetric Hessian path.
+    linop = sparsify(jax.vmap(linear_fn, in_axes=-1, out_axes=0))(seed)
     # Scalar `linear_fn` (e.g. `jacfwd` of a scalar function): the
-    # post-vmap output is 1D `(n,)` but our walker may produce a 2D
-    # LinOp with shape `(n, 1)` (BE can't be 1D — min ndim is
-    # `n_sparse=2`). When `len(linop.shape) > len(expected_shape)`
-    # AND the extra axes are size-1, reshape to the expected shape.
+    # post-vmap output may be 1D `(n,)` but our walker can emit a 2D
+    # LinOp with shape `(n, 1)`. When the extra axes are size-1,
+    # reshape to the user-facing expected shape.
     expected_shape = jax.eval_shape(
         jax.vmap(linear_fn, in_axes=-1, out_axes=-1),
         jax.ShapeDtypeStruct((n, n), primal.dtype)).shape
@@ -283,22 +287,46 @@ def materialize(linear_fn, primal, format: str = "dense"):
         if int(np.prod(sh)) != int(np.prod(expected_shape)):
             return out
         return out.reshape(expected_shape)
-    if format == "dense":
-        out = linop.todense() if isinstance(linop, LinOpProtocol) else linop
-        return _match(out)
-    bcoo = linop.to_bcoo() if hasattr(linop, 'to_bcoo') else linop
-    # Smart-densify at output: at `nse >= prod(shape)` the BCOO stores
-    # at least as many float values as dense AND carries 2·nse index
-    # ints on top — strictly worse than dense. DUAL-class problems
-    # (small n, highly-connected) hit this when `_bcoo_concat` stacks
-    # many overlapping BCOO operands without deduping.
-    if isinstance(bcoo, sparse.BCOO):
-        total = 1
-        for s in bcoo.shape:
-            total *= int(s)
-        if bcoo.nse >= total:
-            return _match(bcoo.todense())
-    return _match(bcoo)
+    # Boundary canonicalisation: BCOO is treated specially, then anything
+    # else gets `.transpose()` (free / fuses).
+    # Note: `LinOpProtocol` is runtime_checkable and BCOO matches it
+    # structurally, so we test BCOO explicitly first.
+    if isinstance(linop, sparse.BCOO):
+        # Smart-densify: BCOO with `nse >= prod(shape)` stores at least as
+        # much float payload as dense PLUS 2·nse index ints — strictly
+        # worse. DUAL-class problems (small n, highly-connected) hit this
+        # via `_bcoo_concat` stacking overlapping operands without dedup.
+        # 9/299 sweep problems rely on this fallback (DIXMAANA1, OSBORNEB,
+        # HS110, LEVYMONT6, BQP1VAR, DUALC1/2/5/8); origin/main has the
+        # same load-bearing dependency.
+        if format == "dense" or linop.nse >= int(np.prod(linop.shape)):
+            # Densify, then transpose unless symmetric. XLA fuses dense
+            # transpose; this is cheaper than `bcoo.transpose().todense()`
+            # (which would emit `jnp.flip` on indices first).
+            out = linop.todense()
+            return _match(out if symmetric else out.transpose())
+        # Keep as BCOO. Skip transpose iff symmetric (H == H^T).
+        return _match(linop if symmetric else linop.transpose())
+    # Not a BCOO — `.transpose()` is free for LinOps (metadata flag flip
+    # for BEllpack, no-op for the symmetric Diagonal forms) and fuses with
+    # the materialize fusion for ndarrays. `LinOp.transpose(axes=None)`
+    # matches `numpy.transpose` semantics (full axis reverse).
+    linop = linop.transpose()
+    if isinstance(linop, LinOpProtocol):
+        if format == "dense":
+            return _match(linop.todense())
+        # All our own LinOps (Diagonal/ConstantDiagonal/BEllpack) define
+        # `to_bcoo`. The explicit `hasattr` guard surfaces a clear error
+        # if a new LinOp class is added that doesn't, instead of an
+        # opaque AttributeError deep inside.
+        if hasattr(linop, "to_bcoo"):
+            return _match(linop.to_bcoo())
+        raise NotImplementedError(
+            f"format='bcoo' requested but LinOp {type(linop).__name__} "
+            f"has no `to_bcoo` method."
+        )
+    # Plain ndarray (chain densified mid-walk).
+    return _match(linop)
 
 
 # -------------------------- jax-like public API --------------------------
@@ -363,7 +391,7 @@ def hessian(f, *, format: str = "dense"):
     """
     def wrapped(y):
         _, lin = jax.linearize(jax.grad(f), y)
-        return materialize(lin, y, format=format)
+        return materialize(lin, y, format=format, symmetric=True)
     return wrapped
 
 

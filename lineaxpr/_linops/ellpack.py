@@ -368,22 +368,23 @@ class BEllpack:
 
         Accepts three forms:
 
-        - `axes is None`: reverse `(*batch_shape, out_size)` — the
-          structural form. V (in-axis) stays at the structural tail.
+        - `axes is None`: full V-augmented axis reverse, matching
+          `numpy.transpose` semantics — equivalent to passing
+          `tuple(range(ndim))[::-1]`. For a 2D unbatched BE this is the
+          matrix transpose `(1, 0)` (a flag flip).
         - `axes` of length `n_batch + 1`: structural perm over
-          `(*batch_shape, out_size)`.
+          `(*batch_shape, out_size)` — V stays at its tail position.
         - `axes` of length `n_batch + 2`: full V-augmented perm. If V's
           original position (axis 0 for transposed=True, axis -1 for
           transposed=False) ends up unmoved, this reduces to the
-          structural form. The 2D unbatched cross-V swap (`(1, 0)`)
-          flips `transposed` for free. Other cross-V perms (V swapped
-          with a non-primal axis on rank > 2) are unsupported and
-          raise — BE's structural representation can't natively place
-          V mid-batch.
+          structural form. The 2D unbatched cross-V swap `(1, 0)` flips
+          `transposed` for free. Other cross-V perms (V swapped with a
+          non-primal axis on rank > 2) are unsupported and raise — BE's
+          structural representation can't natively place V mid-batch.
         """
         nb = self.n_batch
         permutation = (tuple(int(p) for p in axes) if axes is not None
-                       else tuple(range(nb + 1))[::-1])
+                       else tuple(range(nb + 2))[::-1])
         # Identity perm — return self.
         if permutation == tuple(range(len(permutation))):
             return self
