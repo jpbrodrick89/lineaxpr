@@ -489,18 +489,28 @@ def _(op, *, n, **params):
 
 @reduce_sum_op.register(ConstantDiagonal)
 def _(op, *, n, **params):
-    """CD: dense fallback (see comment in unary.py about XLA fusion)."""
-    axes = params["axes"]
-    dense = op.todense()
-    return jnp.sum(dense, axis=tuple(axes))
+    """ConstantDiagonal = data * I. reduce_sum over either single axis is
+    `data * ones(n)`; reduce_sum over both is `data * n`. Avoids
+    `op.todense()` materialising an (n, n) intermediate only to sum back."""
+    axes = tuple(params["axes"])
+    if axes in ((0,), (1,)):
+        return jnp.full((n,), op.data, dtype=op.dtype)
+    if set(axes) == {0, 1}:
+        return jnp.asarray(op.data) * n
+    raise ValueError(f"reduce_sum_op(ConstantDiagonal): unsupported axes={axes}")
 
 
 @reduce_sum_op.register(Diagonal)
 def _(op, *, n, **params):
-    """Diagonal: dense fallback (same XLA fusion reason as CD)."""
-    axes = params["axes"]
-    dense = op.todense()
-    return jnp.sum(dense, axis=tuple(axes))
+    """Diagonal = sum_i data[i] * e_i e_i^T. reduce_sum over either single
+    axis returns `data` directly; reduce_sum over both returns `sum(data)`.
+    Avoids `op.todense()` materialising an (n, n) intermediate."""
+    axes = tuple(params["axes"])
+    if axes in ((0,), (1,)):
+        return op.data
+    if set(axes) == {0, 1}:
+        return jnp.sum(op.data)
+    raise ValueError(f"reduce_sum_op(Diagonal): unsupported axes={axes}")
 
 
 @gather_op.register(ConstantDiagonal) # pyrefly: ignore [bad-argument-type]
