@@ -107,6 +107,15 @@ def _walk_jaxpr(jaxpr, env, n):
       * (False, concrete_array) — this var is pure closure data.
     Literals are read directly from `.val`; traced status comes from the
     invars the caller seeded.
+
+    Closures may carry a leading vmap-batch axis of size n (from
+    broadcast_in_dim eqns added by vmap, or from ECF-folded constvars).
+    The walker passes them through unmodified; rules that depend on
+    primal-shape closures (concat / select_n / scatter_add) peel the
+    leading axis themselves at the consumption point. See commit
+    96d884c — the previous walker-level strip was correctness coercion,
+    not perf, and the rule-local peel keeps responsibility with the
+    rules that actually care about the shape.
     """
     def read(atom):
         if isinstance(atom, core.Literal):
