@@ -310,7 +310,10 @@ def materialize(linear_fn, primal, format: str = "dense", symmetric: bool = Fals
     # Not a BCOO — `.transpose()` is free for LinOps (metadata flag flip
     # for BEllpack, no-op for the symmetric Diagonal forms) and fuses with
     # the materialize fusion for ndarrays. `LinOp.transpose(axes=None)`
-    # matches `numpy.transpose` semantics (full axis reverse).
+    # matches `numpy.transpose` semantics (full axis reverse). We always
+    # apply it: even for `symmetric=True` the resulting `transpose_copy_
+    # fusion` HLO op acts as a layout hint that XLA uses to pick better
+    # fusion strategies for the upstream chain (e.g. LUKSAN17LS-class).
     linop = linop.transpose()
     if isinstance(linop, LinOpProtocol):
         if format == "dense":
