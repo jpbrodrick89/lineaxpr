@@ -124,6 +124,15 @@ def _select_n_rule(invals, traced, n, **params):
     if not any(case_traced):
         return None  # caller's constant-prop path handles concrete eval
 
+    # Closure pred may carry a leading vmap-batch axis of size n. The
+    # branch decision is identical across batch elements (broadcast),
+    # so peel the axis and operate in the primal frame. Avoids
+    # downstream `(n, *primal)` vs `(*primal,)` shape conflicts in
+    # the where/select_n masking math below.
+    if (not pred_traced and hasattr(pred, "shape")
+            and len(pred.shape) > 0 and int(pred.shape[0]) == n):
+        pred = pred[0]
+
     # Structural fast path (single traced op, rest closures): output row i
     # is zero wherever pred picks a closure case, else matches the traced
     # op's row i. Promote (Constant)Diagonal → BEllpack first, then mask.

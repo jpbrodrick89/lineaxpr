@@ -234,16 +234,25 @@ def _concatenate_rule(invals, traced, n, **params):
     # structurally zero, so the result is `op.pad_rows(left, right)`.
     # `pad_rows` preserves the transposed flag and pads `out_size`,
     # which is the primal-output axis under either flag.
+    #
+    # Closures may carry a leading vmap-batch axis of size n (e.g.
+    # `(n, k)` instead of `(k,)`); peel it for the size/dimension
+    # arithmetic so primal-shape `(k,)` and post-vmap `(n, k)` both
+    # take the fast path.
+    def _primal_shape(v):
+        if hasattr(v, 'shape') and len(v.shape) > 0 and int(v.shape[0]) == n:
+            return v.shape[1:]
+        return v.shape
     closures_1d = all(
-        len(v.shape) == 1
+        len(_primal_shape(v)) == 1
         for v, t in zip(invals, traced) if not t and hasattr(v, "shape")
     )
     fast_path_dim = (dimension == 0) or (dimension == 1 and closures_1d)
     if fast_path_dim and len(traced_idxs) == 1:
         idx = traced_idxs[0]
         op = invals[idx]
-        left_total = sum(int(invals[i].shape[0]) for i in range(idx))
-        right_total = sum(int(invals[i].shape[0])
+        left_total = sum(int(_primal_shape(invals[i])[0]) for i in range(idx))
+        right_total = sum(int(_primal_shape(invals[i])[0])
                           for i in range(idx + 1, len(invals)))
         # Promote symmetric LinOps to BE. ConstantDiagonal/Diagonal
         # are symmetric so dense rendering is identical either way; use
@@ -297,7 +306,14 @@ def _concatenate_rule(invals, traced, n, **params):
         if t:
             parts.append(next(traced_iter))
         else:
-            zero_shape = (n,) + v.shape if v_at_zero else v.shape + (n,)
-            parts.append(jnp.broadcast_to(v[None] * 0 if v_at_zero
-                                          else v[..., None] * 0, zero_shape))
+            # Closure may carry a leading vmap-batch axis of size n; peel
+            # so zero-shape construction sees the primal closure shape.
+            v_primal_shape = (
+                v.shape[1:] if (hasattr(v, "shape") and len(v.shape) > 0
+                                and int(v.shape[0]) == n)
+                else v.shape
+            )
+            zero_shape = (n,) + v_primal_shape if v_at_zero else v_primal_shape + (n,)
+            zeros = jnp.zeros(zero_shape, jnp.asarray(v).dtype)
+            parts.append(zeros)
     return lax.concatenate(parts, dimension)

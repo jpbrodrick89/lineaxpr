@@ -78,7 +78,6 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import lax
 from jax.experimental import sparse
 from jax.extend import core
 
@@ -123,25 +122,7 @@ def _walk_jaxpr(jaxpr, env, n):
             # and stash as closure data. Important for constant-H problems
             # (DUAL, CMPC) — lets the whole walk fold to a trace-time BCOO
             # literal. See docs/RESEARCH_NOTES.md §10.
-            #
-            # Special-case `broadcast_in_dim` that adds the vmap batch dim
-            # (size n at axis 0, 0 not in broadcast_dimensions): bind with
-            # the unbroadcast shape so we don't materialise n redundant
-            # copies of the closure. Equivalent to taking `out[0]` after a
-            # full-size bind, but skips the wasteful O(n·prod(rest))
-            # intermediate that XLA would otherwise stride-0 fuse but our
-            # eager-dispatch path materialises faithfully.
-            if (eqn.primitive is lax.broadcast_in_dim_p
-                    and len(eqn.params.get('shape', ())) > 0
-                    and int(eqn.params['shape'][0]) == n
-                    and 0 not in eqn.params.get('broadcast_dimensions', ())):
-                rest_shape = tuple(eqn.params['shape'][1:])
-                rest_bdims = tuple(d - 1 for d in eqn.params['broadcast_dimensions'])
-                new_params = {**eqn.params, 'shape': rest_shape,
-                              'broadcast_dimensions': rest_bdims}
-                concrete_outs = eqn.primitive.bind(*invals, **new_params)
-            else:
-                concrete_outs = eqn.primitive.bind(*invals, **eqn.params)
+            concrete_outs = eqn.primitive.bind(*invals, **eqn.params)
             if eqn.primitive.multiple_results:
                 for v, o in zip(eqn.outvars, concrete_outs):
                     env[v] = (False, o)
@@ -191,22 +172,7 @@ def _walk_with_seed(linear_fn, seed_linop):
     (invar,) = jaxpr.invars
     n = seed_linop.shape[-1]
 
-    # Under EAGER_CONSTANT_FOLDING=TRUE, broadcast_in_dim equations that add b=n
-    # as a new leading dim are pre-folded into constvars — our equation-level
-    # strip in _walk_jaxpr never fires for them.  A broadcast-result constvar has
-    # all identical rows (c == c[0]), unlike genuine non-uniform closure data.
-    # Strip those here so the rest of the walk sees the pre-vmap (structural) shape.
-    def _strip_if_broadcast(c):
-        if (hasattr(c, "shape") and len(c.shape) > 1
-                and int(c.shape[0]) == n):
-            try:
-                if jnp.all(c == c[0]):
-                    return c[0]
-            except Exception:
-                pass
-        return c
-
-    env: dict = {v: (False, _strip_if_broadcast(c))
+    env: dict = {v: (False, c)
                  for v, c in zip(jaxpr.constvars, cj.consts)}
     env[invar] = (True, seed_linop)
     _walk_jaxpr(jaxpr, env, n)
