@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax._src.interpreters.partial_eval import DynamicJaxprTracer
 from jax.experimental import sparse
@@ -117,13 +118,17 @@ def _(op, *, n, **params):
             and all(s == 1 for s in shape[1:])):
         n_in = int(op.shape[0])
         # BCOO at shape `shape` with `nse = n_in` entries, all at
-        # column 0 of axis 1.
-        idx_flat = jnp.arange(n_in, dtype=jnp.int64)
-        zeros_flat = jnp.zeros((n_in,), dtype=jnp.int64)
+        # column 0 of axis 1. Indices are deterministic (`range(n)` for
+        # rows, zeros for trailing axes); use numpy so they're static
+        # constants at trace time — gives XLA's constant-folding pass
+        # the chance to elide the build/scatter chain when downstream
+        # consumers densify (e.g. `_add_rule`'s `bcoo.todense()` path).
+        idx_flat = np.arange(n_in, dtype=np.int64)
+        zeros_flat = np.zeros((n_in,), dtype=np.int64)
         index_cols = [idx_flat] + [zeros_flat] * (len(shape) - 1)
-        indices = jnp.stack(index_cols, axis=-1)
+        indices = np.stack(index_cols, axis=-1)
         return sparse.BCOO(
-            (op, indices), shape=shape,
+            (op, indices), shape=shape,  # pyrefly: ignore [bad-argument-type]
             indices_sorted=True, unique_indices=True,
         )
     return lax.broadcast_in_dim_p.bind(op, **params)
