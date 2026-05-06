@@ -68,6 +68,36 @@ _walk_jaxpr(jaxpr, env, n):
 
 Each primitive has a rule that knows how to propagate LinOps.
 
+### Closure shapes (post-vmap convention)
+
+`materialize` traces `vmap(linear_fn, in_axes=-1, out_axes=0)`, so
+the jaxpr the walker sees has every variable lifted by a leading
+vmap-batch axis of size `n`. For traced LinOps that axis is encoded
+implicitly (e.g. via `BEllpack.transposed`); for _closures_ it
+appears explicitly when JAX inserts `broadcast_in_dim` to align a
+non-batched constant with the batched program. Closures may then
+reach a rule with shape `(n, *primal_shape)` instead of
+`(*primal_shape,)`.
+
+The walker passes closures through unmodified. Three rules
+materially depend on the primal shape and peel the leading axis at
+the consumption point:
+
+- `_concatenate_rule` — `_primal_shape(v)` helper used in the
+  `closures_1d` gate, the `left_total`/`right_total` arithmetic, and
+  the dense-fallback zero-shape construction.
+- `_select_n_rule` — peels `pred[0]` at rule entry. The branch
+  decision is broadcast across the vmap batch, so taking the first
+  slice is exact.
+- `_scatter_add_rule` — peels operand (the closure zero-matrix to
+  scatter into) when its leading axis is `n`.
+
+Earlier the walker had a centralised "strip" that squeezed closures
+back to primal shape before any rule saw them. It was removed in
+commit `96d884c` (the strip was correctness coercion, not perf — the
+optimisation was empirically perf-neutral and the rule-local peel
+keeps responsibility with the rules that actually care).
+
 ## LinOp forms
 
 Env values are `(traced: bool, value)`. For traced vars, `value` is one
