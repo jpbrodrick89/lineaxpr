@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
@@ -143,11 +144,21 @@ def _scatter_add_rule(invals, traced, n, **params):
     if to and tu:
         # Both traced — `scatter_add` is bilinear: linearity gives
         # `scatter_add(op, idx, upd) == op + scatter_add(0, idx, upd)`.
-        # Compute the scatter contribution against a zero base via the
-        # existing `not to` path, then add the operand back via
-        # `_add_rule`. Handles e.g. `f(x) = x.at[idx].add(g(x))` where
-        # both `x` and `g(x)` depend on the input — common when
-        # sparsify is used directly on a non-linearize-derived function.
+        # If both operands are already dense (jax.Array or
+        # DynamicJaxprTracer), short-circuit to `lax.scatter_add`
+        # directly — the decomposition path would build a zero base,
+        # scatter into it, then dense-add the operand. JAX's primitive
+        # does it in one op.
+        from jax._src.interpreters.partial_eval import DynamicJaxprTracer  # noqa: PLC0415
+        _DENSE = (jax.Array, DynamicJaxprTracer)
+        if isinstance(operand, _DENSE) and isinstance(updates, _DENSE):
+            return lax.scatter_add(operand, scatter_indices, updates,
+                                   **params)
+        # Otherwise decompose: compute scatter contribution via the
+        # existing closure-operand path, then add operand back. Keeps
+        # structural sparsity through whichever side is a LinOp.
+        # Handles e.g. `f(x) = x.at[idx].add(g(x))` where both `x` and
+        # `g(x)` depend on the input.
         from .add import _add_rule  # noqa: PLC0415
         zero_base = jnp.zeros(operand.shape, operand.dtype)
         scatter_part = _scatter_add_rule(
