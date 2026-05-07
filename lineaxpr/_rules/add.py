@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import operator
 import os
+from functools import singledispatch
 
 import jax
 import jax.numpy as jnp
@@ -19,9 +20,9 @@ from .._linops import (
     LinOpProtocol,
     _bcoo_concat,
     _ellpack_to_bcoo_batched,
-    broadcast_in_dim_op,
     replace_slots,
 )
+from .promote import promote_formats
 
 # ---------------------------------------------------------------------------
 # Tuneable constants (configurable at runtime via env or direct assignment)
@@ -381,339 +382,169 @@ def _add_be_overlap_merge(ep1, ep2, n):
 # ---------------------------------------------------------------------------
 
 def _add_rule(invals, traced, n, **params):
-    """Handle `lax.add_p` / `add_any_p`: sum compatible LinOps, promoting to
-    the least-specific form needed. Dispatch is on the set of input kinds.
+    """Handle `lax.add_p` / `add_any_p`: sum compatible LinOps.
 
-    Phase B transposed-flag handling: if all traced BEllpack operands
-    have `transposed=True`, flip them to canonical (free flag flip),
-    run the rest of the rule, flip the result back. If flags are
-    mixed, densify any transposed=True BE first (lossy but correct;
-    structural sparsity could be recovered later by adding native
-    BE row/col-swap real-motion).
+    Two-stage pipeline:
+      1. `promote_formats` brings traced operands to a common format
+         (BE+Diag → BE band; BE+BCOO → BCOO; BE+dense → dense; BE_T (n,1)
+         + 1D ndarray → both 1D; mixed-flag BE+BE raises).
+      2. `_add_consistent` dispatches to the format-specific add (BE
+         dispatch handles V-axis-middle, all-BE_T paths; BCOO does
+         `_bcoo_concat`; Diag/CD/dense route through `_add_rule_canonical`
+         which is the BE_F + mixed body).
     """
     del params
+    invals = promote_formats(invals, traced, n)
+    return _add_consistent(invals, traced, n)
 
-    # ---- Phase B: pre-process transposed flags -----
-    # Flip-and-flip-back only safe when ALL traced operands are BE with
-    # the same transposed flag. If any traced operand is non-BE (BCOO,
-    # dense, CD/Diagonal which are symmetric), or flags are mixed,
-    # densify the transposed=True BEs so the rest of the rule sees
-    # logical-view dense or canonical BEs.
-    all_traced = [v for v, t in zip(invals, traced) if t]
-    traced_be = [v for v in all_traced if isinstance(v, BEllpack)]
 
-    # V-axis-middle fast path: all traced are BE with same v_axis (set,
-    # i.e. middle), same shape, same in_cols, same row range. Merge by
-    # summing data directly. Used by EIGEN-class chains where two
-    # parallel BEs converge at v_axis=middle before a final transpose.
-    if (traced_be
-            and len(traced_be) == len(all_traced)
-            and all(b.v_axis is not None for b in traced_be)
+def _add_consistent(invals, traced, n):
+    """Dispatch to format-specific add. After `promote_formats`, all
+    traced operands share the same format; we dispatch on the type of
+    the first traced operand."""
+    traced_vals = [v for v, t in zip(invals, traced) if t]
+    if not traced_vals:
+        return None
+    if len(traced_vals) == 1:
+        return traced_vals[0]
+    return _add_dispatch(traced_vals[0], invals, traced, n)
+
+
+@singledispatch
+def _add_dispatch(first, invals, traced, n):
+    """Default: route through `_add_rule_canonical` (handles BE_F,
+    Diagonal, ConstantDiagonal, dense ndarray, and their canonical-frame
+    mixes)."""
+    return _add_rule_canonical(invals, traced, n)
+
+
+@_add_dispatch.register(BEllpack)
+def _(first, invals, traced, n):
+    """All traced are BEllpack at the same flag (`promote_formats`
+    enforced). Fast paths: V-axis-middle merge, then all-BE_T (A.1
+    pre-densify or A.2 flip-recurse-reorient). All-BE_F falls through
+    to `_add_rule_canonical`."""
+    traced_be = [v for v, t in zip(invals, traced) if t]
+    # Defensive: if promote left mixed types (e.g. shape mismatch
+    # blocked promotion), route to canonical.
+    if not all(isinstance(v, BEllpack) for v in traced_be):
+        return _add_rule_canonical(invals, traced, n)
+
+    # V-axis-middle fast path: all BE with same v_axis (set, i.e. middle),
+    # same shape, same in_cols, same row range. Merge by summing data
+    # directly. Used by EIGEN-class chains where two parallel BEs
+    # converge at v_axis=middle before a final transpose.
+    if (all(b.v_axis is not None for b in traced_be)
             and len({b.v_axis for b in traced_be}) == 1
             and len({b.transposed for b in traced_be}) == 1
             and len({b.shape for b in traced_be}) == 1
             and len({(b.start_row, b.end_row) for b in traced_be}) == 1
             and len({tuple(c.tobytes() if hasattr(c, 'tobytes') else id(c)
-                           for c in b.in_cols) for b in traced_be}) == 1):
-        first = traced_be[0]
+                           for c in b.in_cols)
+                     for b in traced_be}) == 1):
+        first_be = traced_be[0]
         summed = sum(b.data for b in traced_be[1:]) + traced_be[0].data
-        return replace_slots(first, data=summed)
+        return replace_slots(first_be, data=summed)
 
-    if traced_be:
-        be_flags = {v.transposed for v in traced_be}
-        all_be = len(traced_be) == len(all_traced)
-        if all_be and be_flags == {True}:
-            # Pre-densify shortcut: when all T=True BEs would band-widen
-            # past `k >= in_size` (e.g. PENALTY3's 200-way reduce_sum
-            # add), flip-flip-back's `_add_rule_canonical` densifies into
-            # a V-at-(-1) Tracer, then needs a real `jnp.transpose` to
-            # restore V-at-0. Build the widened BE at T=True directly
-            # (single concat of data + cols) and densify at T=True
-            # (scatters into V-at-0 canvas) — saves the trailing
-            # transpose vs flip-flip-back.
-            same_range_T = all(
-                v.start_row == traced_be[0].start_row
-                and v.end_row == traced_be[0].end_row
-                and v.out_size == traced_be[0].out_size
-                and v.in_size == traced_be[0].in_size
-                and v.batch_shape == traced_be[0].batch_shape
-                and v.v_axis is None
-                for v in traced_be
-            )
-            if same_range_T:
-                K_total = sum(v.k for v in traced_be)
-                first = traced_be[0]
-                # Only shortcut when even after dedup the result would
-                # densify — count unique col keys; if unique_K >= in_size
-                # then dedup can't bring it below the densify threshold.
-                # (If dedup could rescue sparsity, fall through so the
-                # canonical path takes that branch — see HS38/EGGCRATE,
-                # which have many duplicate cols across operands.)
-                if K_total >= first.in_size:
-                    def _col_key(c):
-                        if isinstance(c, np.ndarray):
-                            return ("np", c.shape, c.tobytes())
-                        if isinstance(c, slice):
-                            return ("slc", c.start, c.stop, c.step)
-                        return ("id", id(c))
-                    unique_keys = set()
-                    for v in traced_be:
-                        for c in v.in_cols:
-                            unique_keys.add(_col_key(c))
-                    if len(unique_keys) >= first.in_size:
-                        # Build widened T=True BE in one shot, densify.
-                        band_axis = first.n_batch + 1
-                        parts = [v.data_2d for v in traced_be]
-                        new_values = (jnp.concatenate(parts, axis=band_axis)
-                                      if len(parts) > 1 else parts[0])
-                        widened = BEllpack(
-                            first.start_row, first.end_row,
-                            tuple(c for v in traced_be for c in v.in_cols),
-                            new_values,
-                            first.out_size, first.in_size,
-                            batch_shape=first.batch_shape,
-                            transposed=True,
-                        )
-                        return widened.todense()
-            # All transposed=True BEs: flip all to canonical (free),
-            # recurse, flip result back. If all operands share the same
-            # v_axis (set or None), restore it on the result so band-
-            # widening preserves the V-at-middle invariant.
-            common_v_axis = (traced_be[0].v_axis
-                             if len({b.v_axis for b in traced_be}) == 1
-                             else None)
-            flipped = [
-                replace_slots(v, transposed=False)
-                if t and isinstance(v, BEllpack) else v
-                for v, t in zip(invals, traced)
-            ]
-            res = _add_rule_canonical(flipped, traced, n)
-            if isinstance(res, BEllpack):
-                return replace_slots(res, transposed=True,
-                                     v_axis=common_v_axis)
-            # The recurse computed in canonical V-at-(-1) frame; we need
-            # V back at axis 0. For ndim==2 that's a swap; for ndim>2
-            # it's "move last axis to front".
-            if isinstance(res, sparse.BCOO):
-                if res.ndim == 2:
-                    return res.transpose(axes=(1, 0))
-                if res.ndim >= 3:
-                    moved = _bcoo_move_v_to_front(res)
-                    if moved is not None:
-                        return moved
-                    perm = (res.ndim - 1,) + tuple(range(res.ndim - 1))
-                    return jnp.transpose(res.todense(), perm)
-                return res
-            if hasattr(res, "ndim") and res.ndim >= 2:
-                perm = (res.ndim - 1,) + tuple(range(res.ndim - 1))
-                return jnp.transpose(res, perm)
-            return res
-        if True in be_flags:
-            # `(n,)` linear-form + no-op-squeezed BE_T `(n, 1)` mix
-            # remains a special case: extract the BE as `(n,)` so the
-            # broadcast lines up with the dense vector. The BE_T's
-            # `(n, 1)` `.todense()` would broadcast to `(n, n)` here.
-            other_is_linear_form = any(
-                t and (
-                    (isinstance(v, jax.Array) and v.ndim == 1
-                     and v.shape[0] == n)
-                    or (isinstance(v, sparse.BCOO) and v.ndim == 1
-                        and v.shape[0] == n)
-                )
-                for v, t in zip(invals, traced)
-            )
-            if other_is_linear_form:
-                # Extract BE_T `(n, 1)` no-op-squeezed col-vector to a
-                # `(n,)` ndarray — and densify a 1D BCOO too so all
-                # operands sum at logical 1D shape (the eqn's expected
-                # output aval is 1D in this V-augmented chain).
-                invals = tuple(
-                    (v.todense()[:, 0]
-                     if (t and isinstance(v, BEllpack) and v.transposed
-                         and v.is_singleton_row())
-                     else v.todense()
-                     if (t and isinstance(v, sparse.BCOO) and v.ndim == 1)
-                     else v)
-                    for v, t in zip(invals, traced)
-                )
-            else:
-                # Pre-process: route any BEllpack through `broadcast_in_dim_op`
-                # with target `(n, n)` and identity bd. The rule's identity-bd
-                # branch returns op unchanged for BEs already at `(n, n)` and
-                # tiles singleton-row BE_T `(n, 1)` to BE_T `(n, n)`.
-                _shapes = [tuple(v.shape) for v, t in zip(invals, traced)
-                           if t and hasattr(v, "shape")]
-                if _shapes and any(s == (n, n) for s in _shapes):
-                    invals = tuple(
-                        (broadcast_in_dim_op(v, n=n, shape=(n, n),
-                                             broadcast_dimensions=(0, 1))
-                         if t and isinstance(v, BEllpack)
-                         else v)
-                        for v, t in zip(invals, traced)
+    if first.transposed:
+        # Pre-densify shortcut (A.1): when all T=True BEs would band-
+        # widen past `k >= in_size` (e.g. PENALTY3's 200-way reduce_sum
+        # add), build the widened BE_T directly + densify in one step
+        # to skip flip/recurse/reorient's trailing transpose.
+        same_range_T = all(
+            v.start_row == traced_be[0].start_row
+            and v.end_row == traced_be[0].end_row
+            and v.out_size == traced_be[0].out_size
+            and v.in_size == traced_be[0].in_size
+            and v.batch_shape == traced_be[0].batch_shape
+            and v.v_axis is None
+            for v in traced_be
+        )
+        if same_range_T:
+            K_total = sum(v.k for v in traced_be)
+            first_be = traced_be[0]
+            # Only shortcut when even after dedup the result would
+            # densify — count unique col keys; if unique_K >= in_size
+            # then dedup can't bring it below the densify threshold.
+            # (If dedup could rescue sparsity, fall through so the
+            # canonical path takes that branch — see HS38/EGGCRATE,
+            # which have many duplicate cols across operands.)
+            if K_total >= first_be.in_size:
+                def _col_key(c):
+                    if isinstance(c, np.ndarray):
+                        return ("np", c.shape, c.tobytes())
+                    if isinstance(c, slice):
+                        return ("slc", c.start, c.stop, c.step)
+                    return ("id", id(c))
+                unique_keys = set()
+                for v in traced_be:
+                    for c in v.in_cols:
+                        unique_keys.add(_col_key(c))
+                if len(unique_keys) >= first_be.in_size:
+                    band_axis = first_be.n_batch + 1
+                    parts = [v.data_2d for v in traced_be]
+                    new_values = (jnp.concatenate(parts, axis=band_axis)
+                                  if len(parts) > 1 else parts[0])
+                    widened = BEllpack(
+                        first_be.start_row, first_be.end_row,
+                        tuple(c for v in traced_be for c in v.in_cols),
+                        new_values,
+                        first_be.out_size, first_be.in_size,
+                        batch_shape=first_be.batch_shape,
+                        transposed=True,
                     )
-                traced_vals = [v for v, t in zip(invals, traced) if t]
-                # Mixed `BE_T + (Diagonal/CD)` (no BCOO/ndarray): flip
-                # all BE_T to canonical (free flag flip), recurse via
-                # canonical body. If it returns a BE result, flip the
-                # flag back to T=True. If it returns a BCOO (e.g. via
-                # the canonical `kinds <= {CD, D, BE, BCOO}` branch
-                # when full-rows isn't met), keep it at canonical
-                # `(out, in)` layout — downstream BCOO rules
-                # (`_select_n_rule`, `_scatter_add_rule`) assume that
-                # convention.
-                # Only fire when the BE_T occupies its full row range:
-                # the canonical body's `kinds <= {CD, D, BE}` branch
-                # requires `full_rows_ok` and would otherwise fall
-                # through to BCOO concat — emitting a BCOO at canonical
-                # layout would clash with downstream rules expecting a
-                # BE here. Partial-row BE_T's keep the densify path.
-                _all_be_full = (
-                    all(isinstance(v, (BEllpack, ConstantDiagonal, Diagonal))
-                        for v in traced_vals)
-                    and all(hasattr(v, 'shape') for v in traced_vals)
-                    and len({tuple(v.shape) for v in traced_vals}) == 1
-                    and all(getattr(v, 'n_batch', 0) == 0
-                            for v in traced_vals
-                            if isinstance(v, BEllpack))
-                    and all(len(v.shape) == 2 and v.shape[0] == v.shape[1]
-                            for v in traced_vals)
-                    and all(v.start_row == 0 and v.end_row == v.shape[0]
-                            for v in traced_vals
-                            if isinstance(v, BEllpack))
-                )
-                if _all_be_full:
-                    flipped = [
-                        replace_slots(v, transposed=False)
-                        if t and isinstance(v, BEllpack) else v
-                        for v, t in zip(invals, traced)
-                    ]
-                    res = _add_rule_canonical(flipped, traced, n)
-                    if isinstance(res, BEllpack):
-                        return replace_slots(res, transposed=True)
-                    # The recurse computed in canonical V-at-(-1) frame;
-                    # we need V back at axis 0.
-                    if isinstance(res, sparse.BCOO):
-                        if res.ndim == 2:
-                            return res.transpose(axes=(1, 0))
-                        if res.ndim >= 3:
-                            moved = _bcoo_move_v_to_front(res)
-                            if moved is not None:
-                                return moved
-                            perm = ((res.ndim - 1,)
-                                    + tuple(range(res.ndim - 1)))
-                            return jnp.transpose(res.todense(), perm)
-                        return res
-                    if hasattr(res, "ndim") and res.ndim >= 2:
-                        perm = ((res.ndim - 1,)
-                                + tuple(range(res.ndim - 1)))
-                        return jnp.transpose(res, perm)
-                    return res
-                # If a BCOO operand is present and all operands have a
-                # `to_bcoo` route at matching shape, promote each to
-                # BCOO and concat (preserves sparsity).
-                if (any(isinstance(v, sparse.BCOO) for v in traced_vals)
-                        and all(hasattr(v, 'shape') for v in traced_vals)
-                        and len({tuple(v.shape) for v in traced_vals}) == 1
-                        and all(isinstance(v, (BEllpack, sparse.BCOO,
-                                                ConstantDiagonal, Diagonal))
-                                for v in traced_vals)):
-                    bcoo_vals = [
-                        v.to_bcoo() if hasattr(v, 'to_bcoo') else v
-                        for v in traced_vals
-                    ]
-                    return _bcoo_concat(bcoo_vals,
-                                        shape=tuple(traced_vals[0].shape))
-                # Mixed transposed-flag BEllpack operands (BE_T + BE_F)
-                # — same shape OR different shape — is a code smell
-                # under the supported vmap(in_axes=-1, out_axes=-1)
-                # convention. An upstream rule must have dropped the
-                # `transposed` flag (or otherwise put V at the wrong
-                # axis) for two parallel sub-trees of the same `add`
-                # to disagree on the layout. Raise loudly rather than
-                # densify or BCOO-promote — patching the symptom in
-                # `_add_rule` hides the upstream bug. Audit the
-                # producers and fix them.
-                _be_only = [v for v in traced_vals
-                            if isinstance(v, BEllpack)]
-                _non_be_traced = [v for v in traced_vals
-                                  if not isinstance(v, BEllpack)]
-                if (len(_be_only) >= 2
-                        and not _non_be_traced
-                        and len({v.transposed for v in _be_only}) > 1):
-                    raise AssertionError(
-                        "_add_rule: mixed transposed-flag BEllpack "
-                        "operands (BE_T + BE_F) — this should not "
-                        "happen under the supported vmap convention "
-                        "(in_axes=-1, out_axes=-1). An upstream rule "
-                        "dropped the `transposed` flag (or put V at "
-                        "the wrong axis); please audit the producers "
-                        "below and file a lineaxpr issue with the "
-                        "minimal `f(y)` that triggers this:\n"
-                        + "\n".join(
-                            f"  BE shape={v.shape} T={v.transposed} "
-                            f"k={v.k} out_size={v.out_size} "
-                            f"in_size={v.in_size} batch={v.batch_shape}"
-                            for v in _be_only)
-                    )
-                # BE (any flag) + Diagonal/CD at same logical shape:
-                # promote Diagonal/CD to a BE band (single-band, identity
-                # cols) at the BE's transposed flag and recurse. The
-                # all-BE band-widening path then deduplicates overlapping
-                # entries structurally — e.g. FLETBV3M (tridiagonal) goes
-                # from `nse=3n-2 + n duplicates` (old BCOO concat) to
-                # exactly `nse=3n-2` (BE band widen). Pays a few µs extra
-                # at extraction for ms-scale savings on every downstream
-                # matrix-vector product (no `sum_duplicates` needed at
-                # the boundary).
-                _has_diag = any(isinstance(v, (ConstantDiagonal, Diagonal))
-                                for v in traced_vals)
-                if (_has_diag
-                        and all(isinstance(v, (BEllpack, ConstantDiagonal,
-                                               Diagonal))
-                                for v in traced_vals)
-                        and all(hasattr(v, 'shape') for v in traced_vals)
-                        and len({tuple(v.shape) for v in traced_vals}) == 1
-                        and all(getattr(v, 'n_batch', 0) == 0
-                                for v in traced_vals
-                                if isinstance(v, BEllpack))):
-                    be_flag = next(v.transposed for v in traced_vals
-                                   if isinstance(v, BEllpack))
+                    return widened.todense()
+        # A.2: flip all to canonical (free flag flip), recurse, re-orient
+        # result back to V-at-0. If all operands share the same v_axis
+        # (set or None), restore it so band-widening preserves the
+        # V-at-middle invariant.
+        common_v_axis = (traced_be[0].v_axis
+                         if len({b.v_axis for b in traced_be}) == 1
+                         else None)
+        flipped = [
+            replace_slots(v, transposed=False)
+            if t and isinstance(v, BEllpack) else v
+            for v, t in zip(invals, traced)
+        ]
+        res = _add_rule_canonical(flipped, traced, n)
+        return _reorient_to_v_at_0(res, common_v_axis=common_v_axis)
 
-                    def _diag_to_be(d, transposed):
-                        if isinstance(d, ConstantDiagonal):
-                            data = jnp.broadcast_to(jnp.asarray(d.data), (d.n,))
-                        else:
-                            data = d.data
-                        return BEllpack(
-                            start_row=0, end_row=d.n,
-                            in_cols=(np.arange(d.n),),
-                            data=data,
-                            out_size=d.n, in_size=d.n,
-                            transposed=transposed,
-                        )
-
-                    invals = tuple(
-                        (_diag_to_be(v, be_flag)
-                         if t and isinstance(v, (Diagonal, ConstantDiagonal))
-                         else v)
-                        for v, t in zip(invals, traced)
-                    )
-                    # All operands now BE at same flag — re-enter the
-                    # add rule, which routes through the all-BE path with
-                    # band-widening dedup.
-                    return _add_rule(list(invals), traced, n)
-                # Last resort: densify T=True BEs so canonical body
-                # sees consistent forms. The mixed-flag BE+BE case is
-                # already raised above; this only fires on
-                # `BE_T + dense / BCOO / Diagonal` mixes that didn't
-                # match the structural BCOO-promote path.
-                invals = tuple(
-                    (v.todense()
-                     if (t and isinstance(v, BEllpack) and v.transposed)
-                     else v)
-                    for v, t in zip(invals, traced)
-                )
+    # All-BE_F path: route to canonical body.
     return _add_rule_canonical(invals, traced, n)
+
+
+@_add_dispatch.register(sparse.BCOO)
+def _(first, invals, traced, n):
+    """All traced are BCOO at the same shape (`promote_formats` to_bcoo'd
+    everything when any operand was BCOO and shapes matched). When shapes
+    didn't match, promote left operands mixed — fall through to canonical
+    which has more sophisticated broadcast-add paths."""
+    traced_vals = [v for v, t in zip(invals, traced) if t]
+    if all(isinstance(v, sparse.BCOO) for v in traced_vals):
+        return _bcoo_concat(traced_vals, shape=tuple(traced_vals[0].shape))
+    return _add_rule_canonical(invals, traced, n)
+
+
+def _reorient_to_v_at_0(res, common_v_axis=None):
+    """Re-orient an `_add_rule_canonical` result (canonical V-at-(-1)
+    frame) back to V-at-0. For BEllpack: flag-flip. For BCOO/dense ≥2D:
+    transpose so the trailing V axis lands at axis 0."""
+    if isinstance(res, BEllpack):
+        return replace_slots(res, transposed=True, v_axis=common_v_axis)
+    if isinstance(res, sparse.BCOO):
+        if res.ndim == 2:
+            return res.transpose(axes=(1, 0))
+        if res.ndim >= 3:
+            moved = _bcoo_move_v_to_front(res)
+            if moved is not None:
+                return moved
+            perm = (res.ndim - 1,) + tuple(range(res.ndim - 1))
+            return jnp.transpose(res.todense(), perm)
+        return res
+    if hasattr(res, "ndim") and res.ndim >= 2:
+        perm = (res.ndim - 1,) + tuple(range(res.ndim - 1))
+        return jnp.transpose(res, perm)
+    return res
 
 
 def _add_rule_canonical(invals, traced, n):

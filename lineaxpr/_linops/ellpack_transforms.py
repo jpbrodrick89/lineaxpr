@@ -955,6 +955,7 @@ def _(op, *, n, **params):
         if isinstance(unbatched, sparse.BCOO):
             return sparse.bcoo_reduce_sum(unbatched, axes=(0,))
         if hasattr(unbatched, 'ndim') and unbatched.ndim >= 1:
+            # pyrefly: ignore [bad-argument-type]
             return jnp.sum(unbatched, axis=0)
         return unbatched
 
