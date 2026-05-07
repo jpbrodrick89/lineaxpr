@@ -311,6 +311,23 @@ def _(op, *, n, **params):
     # form), but our BE has shape (in, 1).
     full_bd = tuple(params["broadcast_dimensions"])
     full_shape = tuple(params["shape"])
+    # Identity-bd branch: source rank == target rank, source dimensions
+    # map to themselves (`bd == range(ndim)`), and target only differs
+    # from source on size-1 axes that get expanded. Covers programmatic
+    # "tile" calls from rule preprocessing (e.g. `_add_rule`'s BE_T
+    # (n,1) → BE_T (n,n) preprocessing). Also catches the no-op case
+    # where source already matches target.
+    if (tuple(full_bd) == tuple(range(len(op.shape)))
+            and len(full_shape) == len(op.shape)
+            and all(t == s or s == 1 for s, t in zip(op.shape, full_shape))):
+        if tuple(full_shape) == tuple(op.shape):
+            return op  # identity broadcast
+        if op.is_singleton_row():
+            # The size-1 axis is the out axis (per is_singleton_row).
+            # Target's corresponding axis carries N. Tile preserves flag.
+            out_axis = 1 if op.transposed else 0
+            N = int(full_shape[out_axis])
+            return op if N == 1 else op.tile_singleton_row(N)
     if (op.transposed and op.is_singleton_row()
             and len(full_bd) == 1 and full_bd[0] == 0
             and len(full_shape) == 2 and full_shape[0] == op.in_size):

@@ -19,6 +19,7 @@ from .._linops import (
     LinOpProtocol,
     _bcoo_concat,
     _ellpack_to_bcoo_batched,
+    broadcast_in_dim_op,
     replace_slots,
 )
 
@@ -536,21 +537,17 @@ def _add_rule(invals, traced, n, **params):
                     for v, t in zip(invals, traced)
                 )
             else:
-                # Pre-process: BE_T `(n, 1)` no-op-squeezed col-vector
-                # mixed with a square `(n, n)` LinOp (Diagonal /
-                # ConstantDiagonal / BEllpack) — broadcast the BE_T to
-                # `(n, n)` by tiling its single row n times. The
-                # flag-aware `tile_singleton_row` method preserves
-                # transposed=True so the result is BE_T (n, n) directly.
+                # Pre-process: route any BEllpack through `broadcast_in_dim_op`
+                # with target `(n, n)` and identity bd. The rule's identity-bd
+                # branch returns op unchanged for BEs already at `(n, n)` and
+                # tiles singleton-row BE_T `(n, 1)` to BE_T `(n, n)`.
                 _shapes = [tuple(v.shape) for v, t in zip(invals, traced)
                            if t and hasattr(v, "shape")]
                 if _shapes and any(s == (n, n) for s in _shapes):
                     invals = tuple(
-                        (v.tile_singleton_row(n)
-                         if (t and isinstance(v, BEllpack) and v.transposed
-                             and v.is_singleton_row()
-                             and v.in_size == n
-                             and tuple(v.shape) != (n, n))
+                        (broadcast_in_dim_op(v, n=n, shape=(n, n),
+                                             broadcast_dimensions=(0, 1))
+                         if t and isinstance(v, BEllpack)
                          else v)
                         for v, t in zip(invals, traced)
                     )
