@@ -656,12 +656,15 @@ def _add_rule(invals, traced, n, **params):
                             for v in _be_only)
                     )
                 # BE (any flag) + Diagonal/CD at same logical shape:
-                # promote to BCOO and concat. Sparsity is preserved
-                # because Diagonal/CD has a fixed n nonzeros and the
-                # BE adds its own structural support — the result is
-                # well-bounded. NOT applied to BE+BE: that case
-                # almost always comes from an upstream `transposed`
-                # flag-drop and should be fixed at the producer.
+                # promote Diagonal/CD to a BE band (single-band, identity
+                # cols) at the BE's transposed flag and recurse. The
+                # all-BE band-widening path then deduplicates overlapping
+                # entries structurally — e.g. FLETBV3M (tridiagonal) goes
+                # from `nse=3n-2 + n duplicates` (old BCOO concat) to
+                # exactly `nse=3n-2` (BE band widen). Pays a few µs extra
+                # at extraction for ms-scale savings on every downstream
+                # matrix-vector product (no `sum_duplicates` needed at
+                # the boundary).
                 _has_diag = any(isinstance(v, (ConstantDiagonal, Diagonal))
                                 for v in traced_vals)
                 if (_has_diag
@@ -673,12 +676,32 @@ def _add_rule(invals, traced, n, **params):
                         and all(getattr(v, 'n_batch', 0) == 0
                                 for v in traced_vals
                                 if isinstance(v, BEllpack))):
-                    bcoo_vals = [
-                        v.to_bcoo() if hasattr(v, 'to_bcoo') else v
-                        for v in traced_vals
-                    ]
-                    return _bcoo_concat(bcoo_vals,
-                                        shape=tuple(traced_vals[0].shape))
+                    be_flag = next(v.transposed for v in traced_vals
+                                   if isinstance(v, BEllpack))
+
+                    def _diag_to_be(d, transposed):
+                        if isinstance(d, ConstantDiagonal):
+                            data = jnp.broadcast_to(jnp.asarray(d.data), (d.n,))
+                        else:
+                            data = d.data
+                        return BEllpack(
+                            start_row=0, end_row=d.n,
+                            in_cols=(np.arange(d.n),),
+                            data=data,
+                            out_size=d.n, in_size=d.n,
+                            transposed=transposed,
+                        )
+
+                    invals = tuple(
+                        (_diag_to_be(v, be_flag)
+                         if t and isinstance(v, (Diagonal, ConstantDiagonal))
+                         else v)
+                        for v, t in zip(invals, traced)
+                    )
+                    # All operands now BE at same flag — re-enter the
+                    # add rule, which routes through the all-BE path with
+                    # band-widening dedup.
+                    return _add_rule(list(invals), traced, n)
                 # Last resort: densify T=True BEs so canonical body
                 # sees consistent forms. The mixed-flag BE+BE case is
                 # already raised above; this only fires on

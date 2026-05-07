@@ -314,17 +314,17 @@
     },
     "FLETBV3M": {
       "n": 5000,
-      "nse": 24998,
+      "nse": 14998,
       "group": "unconstrained"
     },
     "FLETCBV2": {
       "n": 5000,
-      "nse": 24998,
+      "nse": 14998,
       "group": "unconstrained"
     },
     "FLETCBV3": {
       "n": 5000,
-      "nse": 24998,
+      "nse": 14998,
       "group": "unconstrained"
     },
     "FLETCHCR": {
