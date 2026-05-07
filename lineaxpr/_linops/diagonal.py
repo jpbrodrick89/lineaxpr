@@ -635,15 +635,61 @@ def _(op, *, n, padding_value, **params) -> jax.Array:
     return lax.pad(op.todense(), padding_value, **params)
 
 
+def _diag_scatter_simple_1d_bcoo(values, n, operand, scatter_indices):
+    """Emit a `(n, out_size)` BCOO for the simple 1D-scatter pattern:
+    each row k of the diagonal updates contributes one entry to the
+    output at column `scatter_indices[k]`, with value `values[k]`.
+
+    `values` is the per-row scalar value: for `Diagonal` it's
+    `updates.data`; for `ConstantDiagonal` it's `broadcast_to(value, (n,))`.
+    """
+    out_size = operand.shape[0]
+    out_idx = scatter_indices[..., 0].reshape(-1).astype(jnp.int32)
+    rows = jnp.arange(n, dtype=jnp.int32)
+    bcoo_indices = jnp.stack([rows, out_idx], axis=1)
+    return sparse.BCOO((values, bcoo_indices), shape=(n, out_size),
+                       indices_sorted=True, unique_indices=True)
+
+
+def _is_simple_1d_scatter(dnums, operand, n_updates, n):
+    """Gate for the structural BCOO emit path: scatter_collapsed
+    normalized dnums on a 1D operand, with V matching the diagonal
+    LinOp's n."""
+    return (dnums.update_window_dims == ()
+            and tuple(dnums.inserted_window_dims) == (0,)
+            and tuple(dnums.scatter_dims_to_operand_dims) == (0,)
+            and getattr(operand, "ndim", 0) == 1
+            and n_updates == n)
+
+
 @scatter_add_op.register(ConstantDiagonal) # pyrefly: ignore [bad-argument-type]
+def _(updates, *, n, operand, scatter_indices, **params):
+    # ConstantDiagonal as scatter updates: typically the seed
+    # Identity flowing through jacrev of indexing primitives (e.g.
+    # `f(x) = x[indices]`). Each output row k contributes
+    # `updates.data` (a scalar) at the scattered column. Emit a
+    # `(n, out_size)` BCOO directly with n entries — preserves
+    # sparsity vs the densify-and-add path.
+    dnums = params.get("dimension_numbers")
+    if _is_simple_1d_scatter(dnums, operand, updates.n, n):
+        values = jnp.broadcast_to(jnp.asarray(updates.data), (n,))
+        return _diag_scatter_simple_1d_bcoo(values, n, operand, scatter_indices)
+    # Fallback: densify and delegate to the dense scatter_add path.
+    return scatter_add_op(
+        updates.todense(), n=n, operand=operand,
+        scatter_indices=scatter_indices, **params,
+    )
+
+
 @scatter_add_op.register(Diagonal) # pyrefly: ignore [bad-argument-type]
 def _(updates, *, n, operand, scatter_indices, **params):
-    # CD/Diagonal as scatter updates is rare — typically the seed
-    # Identity (= ConstantDiagonal) flows through transpose unchanged
-    # before reaching scatter-add in jacrev/jacfwd of indexing
-    # primitives (e.g. `f(x) = x[indices]`). Densify and delegate to
-    # the dense scatter_add path; the operand is small enough for
-    # this not to matter (size n*n with n = jacrev output size).
+    # Diagonal as scatter updates: each output row k contributes
+    # `updates.data[k]` at the scattered column. Same structure as
+    # ConstantDiagonal but per-row values.
+    dnums = params.get("dimension_numbers")
+    if _is_simple_1d_scatter(dnums, operand, updates.n, n):
+        return _diag_scatter_simple_1d_bcoo(
+            updates.data, n, operand, scatter_indices)
     return scatter_add_op(
         updates.todense(), n=n, operand=operand,
         scatter_indices=scatter_indices, **params,
