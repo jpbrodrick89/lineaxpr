@@ -157,20 +157,25 @@ def _scatter_add_rule(invals, traced, n, **params):
         )
         return _add_rule([operand, scatter_part], [True, True], n)
     if to and not tu:
-        # Operand traced, updates closure (e.g. `x.at[1].add(5)`).
+        # Operand traced, updates closure.
         #
-        # KNOWN GAP: under sparsify semantics this should add the
-        # closure's broadcast contribution to operand (the `5` lands
-        # in every column at the scattered position). We currently
-        # return operand only — correct under the linearize-mode
-        # contract (closures are zero tangents from AD instantiation)
-        # but silently wrong for affine direct-sparsify. Same gap
-        # exists symmetrically in the `not to and tu` path below
-        # (which uses `jnp.zeros(...)` as base and ignores operand's
-        # value). A full sparsify-correct fix would handle closure
-        # values throughout — likely paired with a `linearized=True`
-        # kwarg for users who want the optimization back. Out of
-        # scope for this commit.
+        # Linearize-mode (correct): JAX's linearize materialises the
+        # zero tangent of constants into the constvar — empirically
+        # `jax.make_jaxpr(jax.linearize(lambda x: x.at[1].add(5), ...)
+        # [1])` shows the constvar carrying `Array(0.)`, not `5`.
+        # So returning operand here is correct: operand + 0 = operand.
+        # All public APIs (jacfwd/jacrev/hessian) go through linearize,
+        # so this path produces the right Jacobian for affine inputs.
+        #
+        # Direct-sparsify gap: `lineaxpr.sparsify(f_affine)(M)` walks
+        # `f_affine`'s jaxpr without linearize, so the original `5`
+        # survives as the closure value. We'd then need to add a
+        # broadcast contribution. The same gap pre-exists in the
+        # `not to and tu` path (which uses `jnp.zeros(...)` as base).
+        # A sparsify-correct fix would propagate closure values
+        # throughout — likely paired with a `linearized=True` kwarg
+        # so users who DID linearize can opt into the sparsity-
+        # preserving optimization. Out of scope for this commit.
         return operand
     if not tu:
         return None
