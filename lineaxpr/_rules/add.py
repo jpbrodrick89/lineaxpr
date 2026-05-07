@@ -18,9 +18,7 @@ from .._linops import (
     ColArr,
     ConstantDiagonal,
     Diagonal,
-    LinOpProtocol,
     _bcoo_concat,
-    _ellpack_to_bcoo_batched,
     replace_slots,
 )
 from .promote import promote_formats
@@ -581,66 +579,33 @@ def _(a, b, n):
 
 
 def _add_rule_canonical(invals, traced, n):
-    """Body of _add_rule, expecting all traced BE operands to be at
-    `transposed=False` canonical layout."""
+    """BE_F + BE_F add (called from `_add_consistent.register(BEllpack)`'s
+    BE_F branch). All traced operands are unbatched-or-batched BEllpack
+    at `transposed=False`. Handles:
+
+    * batch broadcast (same non-batch fields, broadcast-compatible
+      batch_shapes);
+    * same-range band-widen (with same-cols fast path + partial-cols
+      dedup);
+    * row-disjoint contiguous union;
+    * pairwise overlap-merge.
+
+    Cross-type cases (CD/Diag/BE/BCOO mix, dense fallback, 1D linear-
+    form) are handled upstream by `promote_formats` and the per-type
+    `_add_consistent` registrations. Anything reaching this body is
+    expected to be all-BE_F."""
     vals = [v for v, t in zip(invals, traced) if t]
     if not vals:
         return None
     if len(vals) == 1:
         return vals[0]
 
-    # Broadcast-add (linear-form + matrix): one operand is a BEllpack
-    # row-vector carrying a sparse linear form (aval () → matrix shape
-    # (1, n)), produced by `_squeeze_rule` on a 1-row slice/gather. Tile
-    # its single sparse row `c` to the other operands' `m` rows —
-    # yielding a k=len(c.in_cols) column-constant BEllpack of shape
-    # (m, n) whose column pattern is c's nonzero columns, row-broadcast.
-    # Then recurse through the same-shape structural paths to widen
-    # bands with the matrix operand. Avoids the O(m·n) dense fallback
-    # on `linear_form + vector` broadcasts that used to bottleneck
-    # LIARWHD-class problems.
-    if len(vals) >= 2:
-        # Only consider LinOp/BCOO shapes — plain arrays (dense fallbacks) have
-        # no well-defined "output size" and must not trigger the tiling path.
-        non_scalar_out = [v.shape[0] for v in vals
-                          if isinstance(v, LinOpProtocol) and v.shape[0] != 1]
-        if non_scalar_out and all(s == non_scalar_out[0] for s in non_scalar_out):
-            target = non_scalar_out[0]
-            tiled_any = False
-            new_vals = []
-            for v in vals:
-                if (isinstance(v, BEllpack) and v.is_singleton_row()
-                        and v.shape[0] == 1):
-                    new_vals.append(v.tile_singleton_row(target))
-                    tiled_any = True
-                else:
-                    new_vals.append(v)
-            if tiled_any:
-                return _add_rule(new_vals, [True] * len(new_vals), n)
-
-    kinds = {type(v) for v in vals}
-
-    # All-ConstantDiagonal with matching n: sum the scalar values.
-    if kinds == {ConstantDiagonal} and all(v.n == vals[0].n for v in vals):
-        return ConstantDiagonal(vals[0].n, sum(v.data for v in vals))
-
-    # Subset of {ConstantDiagonal, Diagonal} with matching n: emit Diagonal.
-    if kinds <= {ConstantDiagonal, Diagonal} and all(v.n == vals[0].n for v in vals):
-        dtype = next((v.data.dtype for v in vals if isinstance(v, Diagonal)),
-                     jnp.result_type(float))
-        total = jnp.zeros(vals[0].n, dtype=dtype)
-        for v in vals:
-            total = total + (
-                jnp.broadcast_to(v.data, (v.n,))
-                if isinstance(v, ConstantDiagonal) else v.data
-            )
-        return Diagonal(total)
-
-    # All-BEllpack with matching (start_row, end_row, out_size, in_size,
-    # batch_shape): extend bands (tuple concat + values stack on the band
-    # axis). O(1) bookkeeping, no per-row value copy. Mismatched ranges
-    # or batch_shapes promote to BCOO below.
-    if kinds == {BEllpack}:
+    # All-BEllpack at this point — promote unifies cross-type cases.
+    assert all(isinstance(v, BEllpack) for v in vals), (
+        f"_add_rule_canonical: expected all-BE, got "
+        f"{[type(v).__name__ for v in vals]}"
+    )
+    if True:
         # Batch-broadcast path: when BE operands share everything except
         # batch_shape AND batch shapes are numpy-broadcast-compatible
         # (e.g. `(1,)` vs `(4643,)`), expand size-1 axes to the common
@@ -767,187 +732,14 @@ def _add_rule_canonical(invals, traced, n):
                 if result is not None:
                     return result
 
-    # Mix of {ConstantDiagonal, Diagonal, BEllpack} at matching (n, n) shape:
-    # promote diagonals to BEllpack bands over the full row range and
-    # widen, avoiding BCOO promote. BEllpack's `(start_row, end_row)`
-    # range must be `(0, n)` for this to work — a diagonal always spans
-    # the full range.
-    if (kinds <= {ConstantDiagonal, Diagonal, BEllpack}
-            and all(v.shape == vals[0].shape for v in vals)):
-        shape = vals[0].shape
-        # Only unbatched 2D shapes can be square; skip this
-        # diagonal-promote path for batched BEllpacks.
-        if len(shape) == 2 and shape[0] == shape[1]:  # square — diagonals fit
-            full_rows_ok = all(
-                not isinstance(v, BEllpack)
-                or (v.start_row == 0 and v.end_row == shape[0])
-                for v in vals
-            )
-            if full_rows_ok:
-                # Convert each operand to an BEllpack over [0, n), then add.
-                n_sq = shape[0]
-                arange_n = np.arange(n_sq)
-                ep_vals = []
-                for v in vals:
-                    if isinstance(v, ConstantDiagonal):
-                        ep_vals.append(BEllpack(
-                            0, n_sq, (arange_n,),
-                            jnp.broadcast_to(jnp.asarray(v.data), (n_sq,)),
-                            n_sq, n_sq,
-                        ))
-                    elif isinstance(v, Diagonal):
-                        ep_vals.append(BEllpack(
-                            0, n_sq, (arange_n,), v.data, n_sq, n_sq,
-                        ))
-                    else:
-                        ep_vals.append(v)
-                return _add_rule(ep_vals, [True] * len(ep_vals), n)
+    # Fallback: BE+BE at matching shape that didn't match any
+    # structural path (e.g. mismatched batch, different ranges that
+    # neither row-disjoint-abut nor overlap-merge handled). Promote
+    # both to BCOO and concat. Loses BE structure but keeps sparsity.
+    if all(v.shape == vals[0].shape for v in vals):
+        bcoo_vals = [v.to_bcoo() for v in vals]
+        return _bcoo_concat(bcoo_vals, shape=vals[0].shape)
 
-    # Batched-rank-preserving BCOO concat for operands that share a
-    # common non-empty batch structure. Fires when either (a) all
-    # operands are BEllpacks with the same non-empty `batch_shape` but
-    # are otherwise incompatible for the structural same-range widen
-    # (e.g. different row ranges from asymmetric pads), or (b) operands
-    # are a mix of batched BEllpacks and already-batched BCOOs
-    # (produced by a previous pass through this same path) with
-    # matching `(*batch, out, in)` shape.
-    #
-    # Preserves the operand rank `(*batch, out, in)` so downstream
-    # rules (notably `_transpose_rule`'s dense fallback) still see the
-    # right number of output axes. The flat-BCOO path below would
-    # collapse to `(prod_batch * out, in)` and break a later transpose
-    # with the original per-output-axis permutation. Regression repro:
-    # CLPLATE / TORSION classes under jit (surfaced by the 0c
-    # structural transpose keeping a batched BE alive where the dense
-    # fallback previously flattened the rank away). Without the mixed
-    # {BE, batched-BCOO} branch, DRCAV1LQ/2LQ regressed from BCOO
-    # (nse=670761) to dense after the first batched-BCOO emission
-    # collided with the next BE add_any.
-    if kinds <= {BEllpack, sparse.BCOO}:
-        be_operands = [v for v in vals if isinstance(v, BEllpack)]
-        bcoo_operands = [v for v in vals if isinstance(v, sparse.BCOO)]
-        be_batch_shapes = {v.batch_shape for v in be_operands}
-        if be_operands and len(be_batch_shapes) == 1:
-            batch = next(iter(be_batch_shapes))
-            if batch:
-                out_size = be_operands[0].out_size
-                in_size = be_operands[0].in_size
-                expected_shape = batch + (out_size, in_size)
-                be_match = all(v.out_size == out_size
-                               and v.in_size == in_size for v in be_operands)
-                bcoo_match = all(
-                    b.n_batch == len(batch) and b.shape == expected_shape
-                    for b in bcoo_operands
-                )
-                if be_match and bcoo_match:
-                    converted = [
-                        _ellpack_to_bcoo_batched(v)
-                        if isinstance(v, BEllpack) else v
-                        for v in vals
-                    ]
-                    return _bcoo_concat(converted, shape=expected_shape)
-
-    # Any combination of {ConstantDiagonal, Diagonal, BEllpack, BCOO} at
-    # compatible matrix shape: promote each to BCOO and concat.
-    # CHARDIS0 disambiguation: two batched BEllpacks can flat-collide to
-    # the same `.shape` while representing different
-    # semantic tensors — e.g. `batch=(n,), out=1, in=m` (col-broadcast,
-    # true shape `(n, 1, m)`) vs `batch=(1,), out=n, in=m` (row-broadcast,
-    # true shape `(1, n, m)`), both flatten to `(n, m)`. Concatenating
-    # their flat BCOOs mis-aligns rows. Guard by requiring all BEllpack
-    # operands to share the same `batch_shape`; the fallback dense
-    # `reduce(add, …)` then broadcasts correctly via numpy-style rules.
-    if kinds <= {ConstantDiagonal, Diagonal, BEllpack, sparse.BCOO}:
-        if all(v.shape == vals[0].shape for v in vals):
-            ep_batch_shapes = {v.batch_shape for v in vals
-                               if isinstance(v, BEllpack)}
-            if len(ep_batch_shapes) <= 1:
-                bcoo_vals = [v.to_bcoo() if hasattr(v, 'to_bcoo') else v for v in vals]
-                return _bcoo_concat(bcoo_vals, shape=vals[0].shape)
-
-    # Linear-form adds: a vector-aval-(k,) LinOp is normally stored as a
-    # (k, n) matrix, but an aval-() linear form emerges either as a (n,)
-    # ndarray (canonical after `_reduce_sum_rule`) or a BEllpack
-    # row-vector/BCOO (after `_squeeze_rule`). When the fallback would mix
-    # these forms it'd broadcast-sum to a (1, n) 2D ndarray that
-    # downstream rules mis-handle. Normalise all linear-form operands to
-    # (n,) ndarrays and sum. Loses row-sparsity info; that's fine —
-    # this branch only fires for the rare mixed-forms case after the
-    # structural matrix paths above already got a chance.
-    # 1D linear-form sparse path: when all operands are 1D-linear-form
-    # representations (BE row/col vectors, 1D BCOOs, or actual 1D
-    # arrays), each can be converted to a 1D BCOO of shape `(n,)` and
-    # concatenated. Preserves sparsity through the canonical body.
-    # Only fires when all operands have static `np.ndarray` in_cols
-    # (so the 1D-BCOO indices are buildable without traced gathers).
-    # Triggered by BROYDN3DLS-class chains where post-vmap forks
-    # produce both BE_T(n, 1) (col-vector, V-at-0) and BE_F(1, n)
-    # (row-vector, V-at-(-1)) representations of the same 1D linear
-    # form (`add_any` aval is `float64[n]` 1D).
-    def _be_to_1d_bcoo(v):
-        """Convert a 1D-linear-form BE (out_size=1, end_row=1) to a
-        1D BCOO of shape (n,). Returns None if cols aren't static."""
-        if not all(isinstance(c, np.ndarray) and c.ndim == 1
-                   and c.shape[0] == 1 for c in v.in_cols):
-            return None
-        cols_concat = np.concatenate([c.reshape(1) for c in v.in_cols])
-        valid_idx = np.where(cols_concat >= 0)[0]
-        valid_cols = cols_concat[valid_idx]
-        # data is (1,) for k=1, (1, k) for k>=2 — flatten to (k,).
-        vals_flat = jnp.asarray(v.data).reshape(-1)
-        valid_vals = vals_flat[jnp.asarray(valid_idx)]
-        return sparse.BCOO(
-            (valid_vals, jnp.asarray(valid_cols[:, None])),
-            shape=(n,),
-        )
-
-    def _as_1d_bcoo(v):
-        if isinstance(v, sparse.BCOO) and v.shape == (n,):
-            return v
-        if isinstance(v, BEllpack) and v.is_singleton_row():
-            return _be_to_1d_bcoo(v)
-        return None
-
-    if (len(vals) >= 2
-            and all((isinstance(v, jax.Array) and v.ndim == 1
-                     and v.shape[0] == n)
-                    or (isinstance(v, sparse.BCOO) and v.shape == (n,))
-                    or (isinstance(v, BEllpack) and v.is_singleton_row())
-                    for v in vals)):
-        as_bcoo = [_as_1d_bcoo(v) for v in vals]
-        if all(b is not None for b in as_bcoo):
-            return _bcoo_concat(as_bcoo, shape=(n,))
-
-    def _as_linear_form_row(v):
-        if isinstance(v, jax.Array) and v.ndim == 1 and v.shape[0] == n:
-            return v
-        if isinstance(v, BEllpack) and v.is_singleton_row():
-            # transposed=False: dense (1, n); transposed=True: dense (n, 1).
-            d = v.todense()
-            return d[0] if not v.transposed else d[:, 0]
-        if isinstance(v, sparse.BCOO) and v.shape == (1, n):
-            return v.todense()[0]
-        if isinstance(v, sparse.BCOO) and v.shape == (n, 1):
-            return v.todense()[:, 0]
-        return None
-    linear_form_rows = [_as_linear_form_row(v) for v in vals]
-    if all(r is not None for r in linear_form_rows):
-        return functools.reduce(operator.add, linear_form_rows)
-
-    # Dense fallback: densify everything and sum. Align V positions
-    # if any operand has V at axis 0 (densified-from-transposed-BE
-    # chain) — transpose the V-at-(-1) ones to match.
-    dense_vals = [v.todense() if isinstance(v, LinOpProtocol) else v for v in vals]
-    v_at_zero = any(d.ndim >= 2 and d.shape[0] == n and d.shape[-1] != n
-                    for d in dense_vals)
-    if v_at_zero:
-        aligned = []
-        for d in dense_vals:
-            if d.ndim >= 2 and d.shape[-1] == n and d.shape[0] != n:
-                # V at -1; move to 0.
-                perm = (d.ndim - 1,) + tuple(range(d.ndim - 1))
-                aligned.append(jnp.transpose(d, perm))
-            else:
-                aligned.append(d)
-        dense_vals = aligned
+    # No matching shape — densify and add. Last resort.
+    dense_vals = [v.todense() for v in vals]
     return functools.reduce(operator.add, dense_vals)
