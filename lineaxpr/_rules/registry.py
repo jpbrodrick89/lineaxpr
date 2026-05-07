@@ -264,25 +264,7 @@ def _scatter_add_rule(invals, traced, n, **params):
         )
         params = dict(params, dimension_numbers=dnums)
 
-    # BCOO updates (non-BEllpack).
-    if isinstance(updates, sparse.BCOO):
-        scatter_collapsed = (
-            dnums.update_window_dims == ()
-            and dnums.inserted_window_dims == (0,)
-            and dnums.scatter_dims_to_operand_dims == (0,)
-        )
-        if not scatter_collapsed:
-            raise NotImplementedError(f"scatter-add with unhandled dnums: {dnums}")
-        out_idx = scatter_indices[..., 0]
-        out_idx_flat = out_idx.reshape(-1)
-        out_size = operand.shape[0]
-        new_rows = out_idx_flat[updates.indices[:, 0]]
-        new_indices = jnp.stack([new_rows, updates.indices[:, 1]], axis=1)
-        return sparse.BCOO(
-            (updates.data, new_indices), shape=(out_size, n)
-        )
-
-    # Dense/BEllpack updates: dispatch.
+    # Dispatch to type-specific handler (Dense / BCOO / BEllpack).
     return scatter_add_op(
         updates, n=n, operand=operand, scatter_indices=scatter_indices, **params
     )

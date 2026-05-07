@@ -21,6 +21,7 @@ from .base import (
     rev_op,
     scale_per_out_row,
     scale_scalar,
+    scatter_add_op,
     slice_op,
     split_op,
     squeeze_op,
@@ -359,3 +360,25 @@ def _(op: sparse.BCOO, *, n, **params):
     # produces large amounts of int64 index broadcast HLO without
     # measurable speed benefit. (Mirrors main's behavior.)
     return lax.broadcast_in_dim_p.bind(op.todense(), **params)
+
+
+@scatter_add_op.register(sparse.BCOO)
+def _(updates: sparse.BCOO, *, n, operand, scatter_indices, **params):
+    # BCOO updates with V at axis 0 (row), sparse axis 1 (out_size).
+    # Caller has already normalised dnums to scatter_collapsed form
+    # (uw=(), iw=(0,), sd=(0,)). Updates' row indices map directly into
+    # `out_idx_flat[updates.indices[:, 0]]`; sparse-axis indices pass
+    # through unchanged. Result is a BCOO over `(out_size, n)`.
+    dnums = params["dimension_numbers"]
+    scatter_collapsed = (
+        dnums.update_window_dims == ()
+        and dnums.inserted_window_dims == (0,)
+        and dnums.scatter_dims_to_operand_dims == (0,)
+    )
+    if not scatter_collapsed:
+        raise NotImplementedError(f"BCOO scatter-add with unhandled dnums: {dnums}")
+    out_idx_flat = scatter_indices[..., 0].reshape(-1)
+    out_size = operand.shape[0]
+    new_rows = out_idx_flat[updates.indices[:, 0]]
+    new_indices = jnp.stack([new_rows, updates.indices[:, 1]], axis=1)
+    return sparse.BCOO((updates.data, new_indices), shape=(out_size, n))
