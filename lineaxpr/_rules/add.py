@@ -630,132 +630,131 @@ def _add_rule_canonical(invals, traced, n):
         f"_add_rule_canonical: expected all-BE, got "
         f"{[type(v).__name__ for v in vals]}"
     )
-    if True:
-        # Batch-broadcast path: when BE operands share everything except
-        # batch_shape AND batch shapes are numpy-broadcast-compatible
-        # (e.g. `(1,)` vs `(4643,)`), expand size-1 axes to the common
-        # shape and recurse. Mirrors `_mul_rule`'s batch-expand — same
-        # sparsity-preservation rationale. Unblocks DMN15103LS etc.
-        # where upstream produces BE with batch=(1,) broadcasting
-        # against BE with batch=(4643,).
-        first = vals[0]
-        same_non_batch = all(
-            v.start_row == first.start_row
-            and v.end_row == first.end_row
-            and v.out_size == first.out_size
-            and v.in_size == first.in_size
+    # Batch-broadcast path: when BE operands share everything except
+    # batch_shape AND batch shapes are numpy-broadcast-compatible
+    # (e.g. `(1,)` vs `(4643,)`), expand size-1 axes to the common
+    # shape and recurse. Mirrors `_mul_rule`'s batch-expand — same
+    # sparsity-preservation rationale. Unblocks DMN15103LS etc.
+    # where upstream produces BE with batch=(1,) broadcasting
+    # against BE with batch=(4643,).
+    first = vals[0]
+    same_non_batch = all(
+        v.start_row == first.start_row
+        and v.end_row == first.end_row
+        and v.out_size == first.out_size
+        and v.in_size == first.in_size
+        for v in vals[1:]
+    )
+    if same_non_batch and not all(v.batch_shape == first.batch_shape
+                                  for v in vals[1:]):
+        target_batch = _broadcast_common_batch([v.batch_shape for v in vals])
+        if target_batch is not None:
+            broadcast_vals = [_broadcast_be_to_batch(v, target_batch)
+                              for v in vals]
+            if all(bv is not None for bv in broadcast_vals):
+                return _add_rule(broadcast_vals, traced, n)
+    same_range = all(
+        v.start_row == first.start_row
+        and v.end_row == first.end_row
+        and v.out_size == first.out_size
+        and v.in_size == first.in_size
+        and v.batch_shape == first.batch_shape
+        for v in vals[1:]
+    )
+    if same_range:
+        n_batch = first.n_batch
+        band_axis = n_batch + 1
+        # Same-cols fast path: if every BEllpack has identical in_cols
+        # tuples (band for band), sum the values tensors directly
+        # (works uniformly for 1D k=1 and 2D k>=2 layouts).
+        same_cols = all(
+            len(v.in_cols) == len(first.in_cols)
+            and all(_cols_equal(c1, c2)
+                    for c1, c2 in zip(v.in_cols, first.in_cols))
             for v in vals[1:]
         )
-        if same_non_batch and not all(v.batch_shape == first.batch_shape
-                                      for v in vals[1:]):
-            target_batch = _broadcast_common_batch([v.batch_shape for v in vals])
-            if target_batch is not None:
-                broadcast_vals = [_broadcast_be_to_batch(v, target_batch)
-                                  for v in vals]
-                if all(bv is not None for bv in broadcast_vals):
-                    return _add_rule(broadcast_vals, traced, n)
-        same_range = all(
-            v.start_row == first.start_row
-            and v.end_row == first.end_row
-            and v.out_size == first.out_size
-            and v.in_size == first.in_size
-            and v.batch_shape == first.batch_shape
-            for v in vals[1:]
-        )
-        if same_range:
-            n_batch = first.n_batch
-            band_axis = n_batch + 1
-            # Same-cols fast path: if every BEllpack has identical in_cols
-            # tuples (band for band), sum the values tensors directly
-            # (works uniformly for 1D k=1 and 2D k>=2 layouts).
-            same_cols = all(
-                len(v.in_cols) == len(first.in_cols)
-                and all(_cols_equal(c1, c2)
-                        for c1, c2 in zip(v.in_cols, first.in_cols))
-                for v in vals[1:]
-            )
-            if same_cols:
-                summed_values = vals[0].data
-                for v in vals[1:]:
-                    summed_values = summed_values + v.data
-                return BEllpack(first.start_row, first.end_row,
-                               first.in_cols, summed_values,
-                               first.out_size, first.in_size,
-                               batch_shape=first.batch_shape)
-            # Partial-match dedup: generalizes same_cols to group bands
-            # across operands by cols-equality. Bands in the same group
-            # sum their values and emit ONE band instead of len(group).
-            # Strict superset of the same_cols fast path (when every
-            # band matches band-for-band, identical behavior). Caps K
-            # at `K_total ≤ BELLPACK_DEDUP_LIMIT` to bound the O(K²)
-            # cols-equality scan at trace time — beyond that, fall
-            # through to the naive widen below.
-            K_total = sum(v.k for v in vals)
-            if K_total <= BELLPACK_DEDUP_LIMIT:
-                result = _add_be_dedup(vals, first, n)
-                if result is not None:
-                    return result
-            # Different cols (or dedup found no reduction): widen bands.
-            # Values shape for n_batch=0 is (nrows,) for k=1 or (nrows, k)
-            # for k>=2; concat along the band axis (axis=1 i.e. the k dim).
-            # For batched values (n_batch>0) the band axis is n_batch+1.
-            parts = [v.data_2d for v in vals]
-            new_values = jnp.concatenate(parts, axis=band_axis) if len(parts) > 1 else parts[0]
-            return _densify_if_wider_than_dense(BEllpack(
-                first.start_row, first.end_row,
-                tuple(c for v in vals for c in v.in_cols), new_values,
-                first.out_size, first.in_size,
-                batch_shape=first.batch_shape), n)
+        if same_cols:
+            summed_values = vals[0].data
+            for v in vals[1:]:
+                summed_values = summed_values + v.data
+            return BEllpack(first.start_row, first.end_row,
+                           first.in_cols, summed_values,
+                           first.out_size, first.in_size,
+                           batch_shape=first.batch_shape)
+        # Partial-match dedup: generalizes same_cols to group bands
+        # across operands by cols-equality. Bands in the same group
+        # sum their values and emit ONE band instead of len(group).
+        # Strict superset of the same_cols fast path (when every
+        # band matches band-for-band, identical behavior). Caps K
+        # at `K_total ≤ BELLPACK_DEDUP_LIMIT` to bound the O(K²)
+        # cols-equality scan at trace time — beyond that, fall
+        # through to the naive widen below.
+        K_total = sum(v.k for v in vals)
+        if K_total <= BELLPACK_DEDUP_LIMIT:
+            result = _add_be_dedup(vals, first, n)
+            if result is not None:
+                return result
+        # Different cols (or dedup found no reduction): widen bands.
+        # Values shape for n_batch=0 is (nrows,) for k=1 or (nrows, k)
+        # for k>=2; concat along the band axis (axis=1 i.e. the k dim).
+        # For batched values (n_batch>0) the band axis is n_batch+1.
+        parts = [v.data_2d for v in vals]
+        new_values = jnp.concatenate(parts, axis=band_axis) if len(parts) > 1 else parts[0]
+        return _densify_if_wider_than_dense(BEllpack(
+            first.start_row, first.end_row,
+            tuple(c for v in vals for c in v.in_cols), new_values,
+            first.out_size, first.in_size,
+            batch_shape=first.batch_shape), n)
 
-        # Row-disjoint union: all-BE with same k / out_size / in_size /
-        # batch_shape=(), row ranges pairwise non-overlapping and union
-        # contiguous. Produced by `reduce_sum → pad` chains (COATING-
-        # class) — each operand is a sparse row-vector at a different
-        # position. Concatenate per-row values and cols along the row
-        # axis to emit one BE spanning the union range without a BCOO
-        # promote per operand.
-        if (first.batch_shape == ()
-                and all(v.batch_shape == () and v.out_size == first.out_size
-                        and v.in_size == first.in_size and v.k == first.k
-                        for v in vals)):
-            sorted_vals = sorted(vals, key=lambda v: v.start_row)
-            abut = all(
-                sorted_vals[i].end_row == sorted_vals[i + 1].start_row
-                for i in range(len(sorted_vals) - 1)
-            )
-            if abut:
-                k_new = first.k
-                if k_new == 1:
-                    parts = [v.data_2d[..., 0] for v in sorted_vals]
-                    new_values = jnp.concatenate(parts, axis=0)
+    # Row-disjoint union: all-BE with same k / out_size / in_size /
+    # batch_shape=(), row ranges pairwise non-overlapping and union
+    # contiguous. Produced by `reduce_sum → pad` chains (COATING-
+    # class) — each operand is a sparse row-vector at a different
+    # position. Concatenate per-row values and cols along the row
+    # axis to emit one BE spanning the union range without a BCOO
+    # promote per operand.
+    if (first.batch_shape == ()
+            and all(v.batch_shape == () and v.out_size == first.out_size
+                    and v.in_size == first.in_size and v.k == first.k
+                    for v in vals)):
+        sorted_vals = sorted(vals, key=lambda v: v.start_row)
+        abut = all(
+            sorted_vals[i].end_row == sorted_vals[i + 1].start_row
+            for i in range(len(sorted_vals) - 1)
+        )
+        if abut:
+            k_new = first.k
+            if k_new == 1:
+                parts = [v.data_2d[..., 0] for v in sorted_vals]
+                new_values = jnp.concatenate(parts, axis=0)
+            else:
+                parts = [v.data for v in sorted_vals]
+                new_values = jnp.concatenate(parts, axis=0)
+            new_in_cols: list[ColArr] = []
+            for b in range(k_new):
+                band_rows = [v.in_cols[b]
+                             for v in sorted_vals]
+                if all(isinstance(c, np.ndarray) for c in band_rows):
+                    new_in_cols.append(np.concatenate(band_rows, axis=0))
                 else:
-                    parts = [v.data for v in sorted_vals]
-                    new_values = jnp.concatenate(parts, axis=0)
-                new_in_cols: list[ColArr] = []
-                for b in range(k_new):
-                    band_rows = [v.in_cols[b]
-                                 for v in sorted_vals]
-                    if all(isinstance(c, np.ndarray) for c in band_rows):
-                        new_in_cols.append(np.concatenate(band_rows, axis=0))
-                    else:
-                        # pyrefly: ignore [bad-argument-type]
-                        new_in_cols.append(jnp.concatenate(
-                            [jnp.asarray(c) for c in band_rows], axis=0))
-                return _densify_if_wider_than_dense(BEllpack(
-                    sorted_vals[0].start_row, sorted_vals[-1].end_row,
-                    tuple(new_in_cols), new_values,
-                    first.out_size, first.in_size,
-                ), n)
+                    # pyrefly: ignore [bad-argument-type]
+                    new_in_cols.append(jnp.concatenate(
+                        [jnp.asarray(c) for c in band_rows], axis=0))
+            return _densify_if_wider_than_dense(BEllpack(
+                sorted_vals[0].start_row, sorted_vals[-1].end_row,
+                tuple(new_in_cols), new_values,
+                first.out_size, first.in_size,
+            ), n)
 
-        # Overlap merge for exactly two unbatched BEllpacks with non-trivial
-        # overlapping (non-same, non-disjoint) row ranges.
-        # Targets BROYDN3DLS / LEVYMONT class.
-        if len(vals) == 2 and all(v.batch_shape == () for v in vals):
-            ep1, ep2 = vals[0], vals[1]
-            if ep1.out_size == ep2.out_size and ep1.in_size == ep2.in_size:
-                result = _add_be_overlap_merge(ep1, ep2, n)
-                if result is not None:
-                    return result
+    # Overlap merge for exactly two unbatched BEllpacks with non-trivial
+    # overlapping (non-same, non-disjoint) row ranges.
+    # Targets BROYDN3DLS / LEVYMONT class.
+    if len(vals) == 2 and all(v.batch_shape == () for v in vals):
+        ep1, ep2 = vals[0], vals[1]
+        if ep1.out_size == ep2.out_size and ep1.in_size == ep2.in_size:
+            result = _add_be_overlap_merge(ep1, ep2, n)
+            if result is not None:
+                return result
 
     # Fallback: BE+BE at matching shape that didn't match any
     # structural path (e.g. mismatched batch, different ranges that
