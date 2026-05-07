@@ -315,26 +315,11 @@ def _(op, *, n, **params):
             and len(full_bd) == 1 and full_bd[0] == 0
             and len(full_shape) == 2 and full_shape[0] == op.in_size):
         # Output shape (in_size, N) with bd=(0,) means: tile the
-        # 1D-semantic row vector to N rows. Each output row is a copy
-        # of the BE's single canonical row — broadcast values & cols
-        # along the new out_size axis.
+        # 1D-semantic row vector to N rows. Delegate to the structural
+        # `tile_singleton_row` method (which preserves the transposed
+        # flag and handles the N==1 no-op).
         N = int(full_shape[1])
-        if N == 1:
-            return op  # (in, 1) → (in, 1): no-op.
-        new_values = jnp.broadcast_to(
-            op.data, (N,) + op.data.shape[1:]
-        )
-        new_in_cols = []
-        for c in op.in_cols:
-            if isinstance(c, np.ndarray):
-                new_in_cols.append(np.broadcast_to(c, (N,)).copy())
-            else:
-                new_in_cols.append(jnp.broadcast_to(jnp.asarray(c), (N,)))
-        return BEllpack(
-            start_row=0, end_row=N,
-            in_cols=tuple(new_in_cols), data=new_values,
-            out_size=N, in_size=op.in_size, transposed=True,
-        )
+        return op if N == 1 else op.tile_singleton_row(N)
     # transposed=True BE with broadcast that only adds trailing
     # size-1 axes (LUKSAN-class): emit a batched BE_T whose new
     # `batch_shape` absorbs the original out_size and the trailing
@@ -637,21 +622,15 @@ def _(op, *, n, **params):
         return op
 
     # Tile 1-row BEllpack to N-row vector via empty broadcast_dimensions.
+    # Output convention: transposed=False (V at the trailing axis after
+    # the rule appends V). For a BE_T input the data is the same — we
+    # flip the flag so the result's primal axes match the rule contract.
     if (op.is_singleton_row()
             and broadcast_dimensions == () and len(shape) == 1):
+        from .base import replace_slots
         N = int(shape[0])
-        new_values = jnp.broadcast_to(op.data, (N,) + op.data.shape[1:])
-        new_in_cols: list[ColArr] = []
-        for c in op.in_cols:
-            if isinstance(c, np.ndarray):
-                new_in_cols.append(np.broadcast_to(c, (N,)).copy())
-            else:
-                new_in_cols.append(jnp.broadcast_to(jnp.asarray(c), (N,)))
-        return BEllpack(
-            start_row=0, end_row=N,
-            in_cols=tuple(new_in_cols), data=new_values,
-            out_size=N, in_size=op.in_size,
-        )
+        tiled = op.tile_singleton_row(N)
+        return tiled if not tiled.transposed else replace_slots(tiled, transposed=False)
 
     # Fallback normalisation: BEllpack row-vector (aval ()) with non-trivial bd.
     if op.is_singleton_row() and broadcast_dimensions == ():

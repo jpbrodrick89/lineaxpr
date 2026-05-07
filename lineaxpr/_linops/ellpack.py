@@ -154,6 +154,38 @@ class BEllpack:
                 and self.start_row == 0
                 and self.end_row == 1)
 
+    def tile_singleton_row(self, target_rows: int) -> "BEllpack":
+        """Broadcast a singleton-row BE along the out axis to `target_rows`.
+
+        Semantically equivalent to `lax.broadcast_in_dim` expanding a
+        size-1 axis: every output row is a copy of the original row
+        (same `in_cols` pattern, `data` repeated). Preserves the
+        `transposed` flag so `BE_T (n, 1)` becomes `BE_T (n, n)` without
+        the caller needing a flag-flip-flop dance.
+
+        Caller is responsible for ensuring `is_singleton_row()` holds —
+        we assert.
+        """
+        assert self.is_singleton_row()
+        # data shape: (1,) for k=1, (1, k) for k>=2; broadcast to
+        # (target_rows,) or (target_rows, k).
+        new_values = jnp.broadcast_to(
+            self.data, (target_rows,) + self.data.shape[1:]
+        )
+        new_in_cols: list[ColArr] = []
+        for c in self.in_cols:
+            if isinstance(c, np.ndarray):
+                new_in_cols.append(np.broadcast_to(c, (target_rows,)).copy())
+            else:
+                # pyrefly: ignore [bad-argument-type]
+                new_in_cols.append(jnp.broadcast_to(jnp.asarray(c), (target_rows,)))
+        return BEllpack(
+            start_row=0, end_row=target_rows,
+            in_cols=tuple(new_in_cols), data=new_values,
+            out_size=target_rows, in_size=self.in_size,
+            transposed=self.transposed,
+        )
+
     @property
     def nse(self):
         """Number of structural entries per batch element (= nrows * k)."""

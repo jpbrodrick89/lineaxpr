@@ -199,36 +199,6 @@ def _densify_if_wider_than_dense(op, n):
     return op
 
 
-def _tile_1row_bellpack(ep, target_rows):
-    """Tile a 1-row BEllpack (out_size=1) to have `target_rows` output rows.
-
-    All rows share the same column pattern (ep.in_cols). Values broadcast
-    by repeating ep.data `target_rows` times along the row axis.
-    Returns a BEllpack with start_row=0, end_row=target_rows.
-    """
-    assert ep.is_singleton_row()
-    # k=1: values shape (1,) → (target_rows,) via broadcast.
-    # k>=2: values shape (1, k) → (target_rows, k).
-    if ep.k == 1:
-        new_values = jnp.broadcast_to(ep.data, (target_rows,))
-    else:
-        new_values = jnp.broadcast_to(ep.data, (target_rows, ep.k))
-    # Cols: 1D (nrows=1,) → broadcast to (target_rows,).
-    new_in_cols: list[ColArr] = []
-    for c in ep.in_cols:
-        if isinstance(c, np.ndarray):
-            # pyrefly: ignore [bad-argument-type]
-            new_in_cols.append(np.broadcast_to(c, (target_rows,)).copy())
-        else:
-            # pyrefly: ignore [bad-argument-type]
-            new_in_cols.append(jnp.broadcast_to(jnp.asarray(c), (target_rows,)))
-    return BEllpack(
-        start_row=0, end_row=target_rows,
-        in_cols=tuple(new_in_cols), data=new_values,
-        out_size=target_rows, in_size=ep.in_size,
-    )
-
-
 def _slice_be_rows(ep, lo, hi):
     """Slice a BEllpack to absolute row range [lo, hi) within its out_size."""
     rel_lo = lo - ep.start_row
@@ -569,20 +539,14 @@ def _add_rule(invals, traced, n, **params):
                 # Pre-process: BE_T `(n, 1)` no-op-squeezed col-vector
                 # mixed with a square `(n, n)` LinOp (Diagonal /
                 # ConstantDiagonal / BEllpack) — broadcast the BE_T to
-                # `(n, n)` by tiling its single column n times. Reuses
-                # `_tile_1row_bellpack` via the user's transpose
-                # pattern: flag-flip BE_T → BE_F (now `(1, n)` row),
-                # tile to `(n, n)` BE_F, flag-flip back to BE_T.
+                # `(n, n)` by tiling its single row n times. The
+                # flag-aware `tile_singleton_row` method preserves
+                # transposed=True so the result is BE_T (n, n) directly.
                 _shapes = [tuple(v.shape) for v, t in zip(invals, traced)
                            if t and hasattr(v, "shape")]
                 if _shapes and any(s == (n, n) for s in _shapes):
                     invals = tuple(
-                        (replace_slots(
-                            _tile_1row_bellpack(
-                                replace_slots(v, transposed=False), n,
-                            ),
-                            transposed=True,
-                        )
+                        (v.tile_singleton_row(n)
                          if (t and isinstance(v, BEllpack) and v.transposed
                              and v.is_singleton_row()
                              and v.in_size == n
@@ -761,11 +725,9 @@ def _add_rule_canonical(invals, traced, n):
             tiled_any = False
             new_vals = []
             for v in vals:
-                if (v.shape[0] == 1
-                        and isinstance(v, BEllpack)
-                        and v.n_batch == 0 and v.start_row == 0
-                        and v.end_row == 1):
-                    new_vals.append(_tile_1row_bellpack(v, target))
+                if (isinstance(v, BEllpack) and v.is_singleton_row()
+                        and v.shape[0] == 1):
+                    new_vals.append(v.tile_singleton_row(target))
                     tiled_any = True
                 else:
                     new_vals.append(v)
