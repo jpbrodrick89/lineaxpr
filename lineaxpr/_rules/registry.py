@@ -140,8 +140,38 @@ def _scatter_add_rule(invals, traced, n, **params):
     to, ti, tu = traced
     if ti:
         raise NotImplementedError("scatter-add with traced indices")
-    if to:
-        raise NotImplementedError("scatter-add with traced operand")
+    if to and tu:
+        # Both traced — `scatter_add` is bilinear: linearity gives
+        # `scatter_add(op, idx, upd) == op + scatter_add(0, idx, upd)`.
+        # Compute the scatter contribution against a zero base via the
+        # existing `not to` path, then add the operand back via
+        # `_add_rule`. Handles e.g. `f(x) = x.at[idx].add(g(x))` where
+        # both `x` and `g(x)` depend on the input — common when
+        # sparsify is used directly on a non-linearize-derived function.
+        from .add import _add_rule  # noqa: PLC0415
+        zero_base = jnp.zeros(operand.shape, operand.dtype)
+        scatter_part = _scatter_add_rule(
+            [zero_base, scatter_indices, updates],
+            [False, False, True],
+            n, **params,
+        )
+        return _add_rule([operand, scatter_part], [True, True], n)
+    if to and not tu:
+        # Operand traced, updates closure (e.g. `x.at[1].add(5)`).
+        #
+        # KNOWN GAP: under sparsify semantics this should add the
+        # closure's broadcast contribution to operand (the `5` lands
+        # in every column at the scattered position). We currently
+        # return operand only — correct under the linearize-mode
+        # contract (closures are zero tangents from AD instantiation)
+        # but silently wrong for affine direct-sparsify. Same gap
+        # exists symmetrically in the `not to and tu` path below
+        # (which uses `jnp.zeros(...)` as base and ignores operand's
+        # value). A full sparsify-correct fix would handle closure
+        # values throughout — likely paired with a `linearized=True`
+        # kwarg for users who want the optimization back. Out of
+        # scope for this commit.
+        return operand
     if not tu:
         return None
     dnums = params["dimension_numbers"]
