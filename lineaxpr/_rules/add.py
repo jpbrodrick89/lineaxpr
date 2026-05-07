@@ -415,9 +415,14 @@ def _add_jaxvals_rule(invals, traced, n, **params):
 def _add_chain(operands, n):
     """Sum N traced operands by chaining binary `_add_rule` calls.
 
-    Used by internal callers (BE-unbatch reductions, batched-add row
-    merges, etc.) that need N-way reductions; JAX's primitives are
-    binary, so this is the structural equivalent."""
+    Callers (BE-unbatch reductions, scatter-add piece reductions,
+    overlap-merge piece adds) start with homogeneous BE inputs, but
+    intermediate results can change type — e.g. the A.1 widened-
+    densify path takes BE+BE → ndarray when band-widening would
+    densify anyway. Subsequent iterations then need promote to
+    handle the new type, so we route through `_add_rule` (which
+    re-promotes each pair) rather than `_add_consistent` directly.
+    """
     if not operands:
         return None
     if len(operands) == 1:
