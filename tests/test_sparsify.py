@@ -215,7 +215,9 @@ def test_add_rule_absorbs_constant_diagonal_into_ellpack():
                 jnp.asarray([[5.0, 50.0], [6.0, 60.0], [7.0, 70.0],
                              [8.0, 80.0], [9.0, 90.0]]),
                 5, 5)
-    result = _add_rule([CD, D, E], [True, True, True], n=5)
+    # JAX add primitives are binary; chain two binary adds.
+    intermediate = _add_rule([CD, D], [True, True], n=5)
+    result = _add_rule([intermediate, E], [True, True], n=5)
     assert isinstance(result, BEllpack)
     # Dedup: CD and D both have cols=arange(5) → merge into 1 band with
     # values [1.5, 2.5, 3.5, 4.5, 5.5]. E's two cols are distinct → 2 bands.

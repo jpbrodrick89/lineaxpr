@@ -21,7 +21,12 @@ from jax._src.lax import slicing as _slicing
 from jax.experimental import sparse
 from jax.extend import core
 
-from .add import _add_rule, BELLPACK_DEDUP_LIMIT, BELLPACK_DEDUP_VECTORISED_MIN
+from .add import (
+    _add_rule,
+    _add_jaxvals_rule,
+    BELLPACK_DEDUP_LIMIT,
+    BELLPACK_DEDUP_VECTORISED_MIN,
+)
 from .mul import _mul_rule
 from .multilinear import _sub_rule, _div_rule, _dot_general_rule
 from .control_flow import (
@@ -248,7 +253,7 @@ materialize_rules[lax.add_p] = _add_rule
 
 try:
     from jax._src.ad_util import add_jaxvals_p
-    materialize_rules[add_jaxvals_p] = _add_rule
+    materialize_rules[add_jaxvals_p] = _add_jaxvals_rule
 except ImportError:
     pass
 

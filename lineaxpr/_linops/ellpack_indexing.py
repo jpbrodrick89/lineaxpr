@@ -250,7 +250,7 @@ def _(updates, *, n, operand, scatter_indices, **params):
         was_transposed = updates.transposed
         updates = updates.to_bcoo()
     else:
-        from lineaxpr._rules.add import _add_rule  # noqa: PLC0415
+        from lineaxpr._rules.add import _add_chain  # noqa: PLC0415
         slices = _bellpack_unbatch(updates)
         be_pieces = []
         static_ok = True
@@ -299,7 +299,7 @@ def _(updates, *, n, operand, scatter_indices, **params):
                 transposed=updates.transposed,
             ))
         if static_ok:
-            return _add_rule(be_pieces, [True] * len(be_pieces), n)
+            return _add_chain(be_pieces, n)
         # Traced indices fallback. For T=True BE input, `to_bcoo()`
         # produces BCOO at `(in, out)` ordering — the OUT axis is at
         # index 1 of `indices`. For T=False, OUT is at index 0. Match

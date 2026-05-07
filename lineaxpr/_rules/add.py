@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import functools
-import operator
 import os
 from functools import singledispatch
 from typing import Any
@@ -373,7 +371,7 @@ def _add_be_overlap_merge(ep1, ep2, n):
                 p.out_size, p.in_size))
         else:
             padded.append(p)
-    return _add_rule(padded, [True] * len(padded), n)
+    return _add_chain(padded, n)
 
 
 # ---------------------------------------------------------------------------
@@ -381,30 +379,52 @@ def _add_be_overlap_merge(ep1, ep2, n):
 # ---------------------------------------------------------------------------
 
 def _add_rule(invals, traced, n, **params):
-    """Handle `lax.add_p` / `add_any_p`: sum operands.
+    """Handle `lax.add_p`: sum two operands.
 
-    Closures (`traced[i] == False`) are constants in the original
-    function — they have zero tangent in the linearized function the
-    walker tracks, so they're dropped (equivalent to adding zero).
-    Only traced operands participate.
-
-    JAX's add_p / add_jaxvals_p are binary, but tests sometimes call
-    `_add_rule` directly with N operands — fold pairwise.
+    JAX's `lax.add_p` is binary. Closures may appear (e.g. when
+    sparsify is used directly on a function with a real `+ const`),
+    in which case the closure participates as a normal operand —
+    promote will densify if needed. Linearize-derived jaxprs don't
+    produce add_p with closures (constants get folded out of the
+    tangent function), so the "real const" path is the direct-
+    sparsify case.
     """
-    del params
-    traced_vals = tuple(v for v, t in zip(invals, traced) if t)
-    if not traced_vals:
+    del traced, params
+    a, b = invals  # add_p is strictly binary
+    pa, pb = promote_formats((a, b), n)
+    return _add_consistent(pa, pb, n)
+
+
+def _add_jaxvals_rule(invals, traced, n, **params):
+    """Handle `add_jaxvals_p` (a.k.a. `add_any` — the printed jaxpr
+    name; same primitive). AD's tangent add: closures are zero
+    tangents by AD construction (a constant in the original function
+    has zero tangent in the linearized function we walk). Drop them
+    and return the other operand directly. If both operands are
+    traced, fall through to the general add path.
+    """
+    a, b = invals  # add_jaxvals_p is strictly binary
+    ta, tb = traced
+    if not ta:
+        return b  # a is zero tangent
+    if not tb:
+        return a  # b is zero tangent
+    return _add_rule(invals, traced, n, **params)
+
+
+def _add_chain(operands, n):
+    """Sum N traced operands by chaining binary `_add_rule` calls.
+
+    Used by internal callers (BE-unbatch reductions, batched-add row
+    merges, etc.) that need N-way reductions; JAX's primitives are
+    binary, so this is the structural equivalent."""
+    if not operands:
         return None
-    if len(traced_vals) == 1:
-        return traced_vals[0]
-    # Pairwise fold over traced operands. Re-promote each pair, since
-    # an intermediate result's type may differ from the originals' (e.g.
-    # A.1 densifies BE+BE → ndarray; the next pair needs re-promotion).
-    promoted = promote_formats(traced_vals, n)
-    result = promoted[0]
-    for b in promoted[1:]:
-        a, b = promote_formats((result, b), n)
-        result = _add_consistent(a, b, n)
+    if len(operands) == 1:
+        return operands[0]
+    result = operands[0]
+    for op in operands[1:]:
+        result = _add_rule([result, op], [True, True], n)
     return result
 
 
@@ -740,6 +760,16 @@ def _add_rule_canonical(invals, traced, n):
         bcoo_vals = [v.to_bcoo() for v in vals]
         return _bcoo_concat(bcoo_vals, shape=vals[0].shape)
 
-    # No matching shape — densify and add. Last resort.
-    dense_vals = [v.todense() for v in vals]
-    return functools.reduce(operator.add, dense_vals)
+    # No path matched — shapes differ AND batch-broadcast didn't
+    # bring them to a common shape. Raise so we can audit how this
+    # was reached (theoretically possible via incompatible batches
+    # like (3,) vs (5,) that `_broadcast_common_batch` rejected, but
+    # not seen in practice).
+    raise NotImplementedError(
+        "_add_rule_canonical: no path matched for BE_F operands at "
+        "mismatched shapes:\n"
+        + "\n".join(
+            f"  shape={v.shape} k={v.k} batch={v.batch_shape} "
+            f"rng=[{v.start_row},{v.end_row})"
+            for v in vals)
+    )

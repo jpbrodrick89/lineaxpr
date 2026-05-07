@@ -793,11 +793,11 @@ def _(op, *, n, **params):
         axes_t = tuple(sorted(axes))
         # Full batch reduction.
         if axes_t == tuple(range(op.n_batch)):
-            from lineaxpr._rules.add import _add_rule  # noqa: PLC0415
+            from lineaxpr._rules.add import _add_chain  # noqa: PLC0415
             slices = _bellpack_unbatch(op)
             if len(slices) == 1:
                 return slices[0]
-            return _add_rule(list(slices), [True] * len(slices), n)
+            return _add_chain(list(slices), n)
         # Partial batch-axis reduction.
         if (axes_t and axes_t[-1] < op.n_batch
                 and len(axes_t) < op.n_batch):
@@ -940,12 +940,12 @@ def _(op, *, n, **params):
     if (op.n_batch > 0
             and tuple(sorted(axes)) == tuple(range(op.n_batch + 1))
             and op.start_row == 0 and op.end_row == op.out_size):
-        from lineaxpr._rules.add import _add_rule  # noqa: PLC0415
+        from lineaxpr._rules.add import _add_chain  # noqa: PLC0415
         slices = _bellpack_unbatch(op)
         if len(slices) == 1:
             unbatched = slices[0]
         else:
-            unbatched = _add_rule(list(slices), [True] * len(slices), n)
+            unbatched = _add_chain(list(slices), n)
         # Reduce remaining out axis. The unbatched LinOp may be BE or
         # BCOO; dispatch accordingly. For BE we pass V-augmented axes
         # (axis 1 for T=True, axis 0 for T=False — the out axis).
