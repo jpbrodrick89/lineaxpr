@@ -6,6 +6,7 @@ import functools
 import operator
 import os
 from functools import singledispatch
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -382,94 +383,92 @@ def _add_be_overlap_merge(ep1, ep2, n):
 # ---------------------------------------------------------------------------
 
 def _add_rule(invals, traced, n, **params):
-    """Handle `lax.add_p` / `add_any_p`: sum compatible LinOps.
+    """Handle `lax.add_p` / `add_any_p`: sum operands.
 
-    Two-stage pipeline:
-      1. `promote_formats` brings traced operands to a common format
-         (BE+Diag → BE band; BE+BCOO → BCOO; BE+dense → dense; BE_T (n,1)
-         + 1D ndarray → both 1D; mixed-flag BE+BE raises).
-      2. `_add_consistent` dispatches to the format-specific add (BE
-         dispatch handles V-axis-middle, all-BE_T paths; BCOO does
-         `_bcoo_concat`; Diag/CD/dense route through `_add_rule_canonical`
-         which is the BE_F + mixed body).
+    Closures (`traced[i] == False`) are constants in the original
+    function — they have zero tangent in the linearized function the
+    walker tracks, so they're dropped (equivalent to adding zero).
+    Only traced operands participate.
+
+    JAX's add_p / add_jaxvals_p are binary, but tests sometimes call
+    `_add_rule` directly with N operands — fold pairwise.
     """
     del params
-    invals = promote_formats(invals, traced, n)
-    return _add_consistent(invals, traced, n)
-
-
-def _add_consistent(invals, traced, n):
-    """Dispatch to format-specific add. After `promote_formats`, all
-    traced operands share the same format; we dispatch on the type of
-    the first traced operand."""
-    traced_vals = [v for v, t in zip(invals, traced) if t]
+    traced_vals = tuple(v for v, t in zip(invals, traced) if t)
     if not traced_vals:
         return None
     if len(traced_vals) == 1:
         return traced_vals[0]
-    return _add_dispatch(traced_vals[0], invals, traced, n)
+    # Pairwise fold over traced operands. Re-promote each pair, since
+    # an intermediate result's type may differ from the originals' (e.g.
+    # A.1 densifies BE+BE → ndarray; the next pair needs re-promotion).
+    promoted = promote_formats(traced_vals, n)
+    result = promoted[0]
+    for b in promoted[1:]:
+        a, b = promote_formats((result, b), n)
+        result = _add_consistent(a, b, n)
+    return result
 
 
 @singledispatch
-def _add_dispatch(first, invals, traced, n):
-    """Default: route through `_add_rule_canonical` (handles BE_F,
-    Diagonal, ConstantDiagonal, dense ndarray, and their canonical-frame
-    mixes)."""
-    return _add_rule_canonical(invals, traced, n)
+def _add_consistent(a, b, n) -> Any:
+    """Default — `promote_formats` should have produced a same-typed
+    pair. If we land here, promote has a gap. Raise loudly so we know
+    to extend promote rather than silently falling through."""
+    raise NotImplementedError(
+        f"_add_consistent: no registration for ({type(a).__name__}, "
+        f"{type(b).__name__}). `promote_formats` should produce a "
+        f"same-typed pair — extend promote to cover this case, or add "
+        f"a registration."
+    )
 
 
-@_add_dispatch.register(BEllpack)
-def _(first, invals, traced, n):
-    """All traced are BEllpack at the same flag (`promote_formats`
-    enforced). Fast paths: V-axis-middle merge, then all-BE_T (A.1
-    pre-densify or A.2 flip-recurse-reorient). All-BE_F falls through
-    to `_add_rule_canonical`."""
-    traced_be = [v for v, t in zip(invals, traced) if t]
-    # Defensive: if promote left mixed types (e.g. shape mismatch
-    # blocked promotion), route to canonical.
-    if not all(isinstance(v, BEllpack) for v in traced_be):
-        return _add_rule_canonical(invals, traced, n)
+@_add_consistent.register(BEllpack)
+def _(a, b, n):
+    """Both operands BEllpack at the same flag (`promote_formats`
+    enforced). Asserts to surface promotion gaps loudly."""
+    assert isinstance(b, BEllpack), (
+        f"_add_consistent[BEllpack]: partner type {type(b).__name__} "
+        f"— promote_formats should have unified to BE."
+    )
 
-    # V-axis-middle fast path: all BE with same v_axis (set, i.e. middle),
+    # V-axis-middle fast path: both BE with same v_axis (set, i.e. middle),
     # same shape, same in_cols, same row range. Merge by summing data
     # directly. Used by EIGEN-class chains where two parallel BEs
     # converge at v_axis=middle before a final transpose.
-    if (all(b.v_axis is not None for b in traced_be)
-            and len({b.v_axis for b in traced_be}) == 1
-            and len({b.transposed for b in traced_be}) == 1
-            and len({b.shape for b in traced_be}) == 1
-            and len({(b.start_row, b.end_row) for b in traced_be}) == 1
-            and len({tuple(c.tobytes() if hasattr(c, 'tobytes') else id(c)
-                           for c in b.in_cols)
-                     for b in traced_be}) == 1):
-        first_be = traced_be[0]
-        summed = sum(b.data for b in traced_be[1:]) + traced_be[0].data
-        return replace_slots(first_be, data=summed)
+    if (a.v_axis is not None and a.v_axis == b.v_axis
+            and a.transposed == b.transposed
+            and a.shape == b.shape
+            and (a.start_row, a.end_row) == (b.start_row, b.end_row)
+            and len(a.in_cols) == len(b.in_cols)
+            and all(_cols_equal(ca, cb)
+                    for ca, cb in zip(a.in_cols, b.in_cols))):
+        return replace_slots(a, data=a.data + b.data)
 
-    if first.transposed:
-        # Pre-densify shortcut (A.1): when all T=True BEs would band-
+    if a.transposed:
+        # Pre-densify shortcut (A.1): when both T=True BEs would band-
         # widen past `k >= in_size` (e.g. PENALTY3's 200-way reduce_sum
         # add), build the widened BE_T directly + densify in one step
         # to skip flip/recurse/reorient's trailing transpose.
+        traced_be = [a, b]
         same_range_T = all(
-            v.start_row == traced_be[0].start_row
-            and v.end_row == traced_be[0].end_row
-            and v.out_size == traced_be[0].out_size
-            and v.in_size == traced_be[0].in_size
-            and v.batch_shape == traced_be[0].batch_shape
+            v.start_row == a.start_row
+            and v.end_row == a.end_row
+            and v.out_size == a.out_size
+            and v.in_size == a.in_size
+            and v.batch_shape == a.batch_shape
             and v.v_axis is None
             for v in traced_be
         )
         if same_range_T:
             K_total = sum(v.k for v in traced_be)
-            first_be = traced_be[0]
             # Only shortcut when even after dedup the result would
             # densify — count unique col keys; if unique_K >= in_size
             # then dedup can't bring it below the densify threshold.
             # (If dedup could rescue sparsity, fall through so the
             # canonical path takes that branch — see HS38/EGGCRATE,
             # which have many duplicate cols across operands.)
-            if K_total >= first_be.in_size:
+            if K_total >= a.in_size:
                 def _col_key(c):
                     if isinstance(c, np.ndarray):
                         return ("np", c.shape, c.tobytes())
@@ -480,49 +479,46 @@ def _(first, invals, traced, n):
                 for v in traced_be:
                     for c in v.in_cols:
                         unique_keys.add(_col_key(c))
-                if len(unique_keys) >= first_be.in_size:
-                    band_axis = first_be.n_batch + 1
+                if len(unique_keys) >= a.in_size:
+                    band_axis = a.n_batch + 1
                     parts = [v.data_2d for v in traced_be]
-                    new_values = (jnp.concatenate(parts, axis=band_axis)
-                                  if len(parts) > 1 else parts[0])
+                    new_values = jnp.concatenate(parts, axis=band_axis)
                     widened = BEllpack(
-                        first_be.start_row, first_be.end_row,
+                        a.start_row, a.end_row,
                         tuple(c for v in traced_be for c in v.in_cols),
                         new_values,
-                        first_be.out_size, first_be.in_size,
-                        batch_shape=first_be.batch_shape,
+                        a.out_size, a.in_size,
+                        batch_shape=a.batch_shape,
                         transposed=True,
                     )
                     return widened.todense()
-        # A.2: flip all to canonical (free flag flip), recurse, re-orient
-        # result back to V-at-0. If all operands share the same v_axis
-        # (set or None), restore it so band-widening preserves the
-        # V-at-middle invariant.
-        common_v_axis = (traced_be[0].v_axis
-                         if len({b.v_axis for b in traced_be}) == 1
-                         else None)
-        flipped = [
-            replace_slots(v, transposed=False)
-            if t and isinstance(v, BEllpack) else v
-            for v, t in zip(invals, traced)
-        ]
-        res = _add_rule_canonical(flipped, traced, n)
+        # A.2: flip both to canonical (free flag flip), recurse, re-orient
+        # result back to V-at-0. If both share the same v_axis (None or
+        # set), restore it so band-widening preserves the V-at-middle
+        # invariant.
+        common_v_axis = a.v_axis if a.v_axis == b.v_axis else None
+        a_f = replace_slots(a, transposed=False)
+        b_f = replace_slots(b, transposed=False)
+        res = _add_rule_canonical([a_f, b_f], [True, True], n)
         return _reorient_to_v_at_0(res, common_v_axis=common_v_axis)
 
-    # All-BE_F path: route to canonical body.
-    return _add_rule_canonical(invals, traced, n)
+    # Both BE_F: route to canonical body.
+    return _add_rule_canonical([a, b], [True, True], n)
 
 
-@_add_dispatch.register(sparse.BCOO)
-def _(first, invals, traced, n):
-    """All traced are BCOO at the same shape (`promote_formats` to_bcoo'd
-    everything when any operand was BCOO and shapes matched). When shapes
-    didn't match, promote left operands mixed — fall through to canonical
-    which has more sophisticated broadcast-add paths."""
-    traced_vals = [v for v, t in zip(invals, traced) if t]
-    if all(isinstance(v, sparse.BCOO) for v in traced_vals):
-        return _bcoo_concat(traced_vals, shape=tuple(traced_vals[0].shape))
-    return _add_rule_canonical(invals, traced, n)
+@_add_consistent.register(sparse.BCOO)
+def _(a, b, n):
+    """Both operands BCOO at the same shape (`promote_formats`
+    to_bcoo'd everything when any operand was BCOO and shapes matched)."""
+    assert isinstance(b, sparse.BCOO), (
+        f"_add_consistent[BCOO]: partner type {type(b).__name__} "
+        f"— promote_formats should have unified to BCOO."
+    )
+    assert a.shape == b.shape, (
+        f"_add_consistent[BCOO]: shape mismatch {a.shape} vs {b.shape} "
+        f"— promote_formats should have unified shapes."
+    )
+    return _bcoo_concat([a, b], shape=tuple(a.shape))
 
 
 def _reorient_to_v_at_0(res, common_v_axis=None):
@@ -545,6 +541,43 @@ def _reorient_to_v_at_0(res, common_v_axis=None):
         perm = (res.ndim - 1,) + tuple(range(res.ndim - 1))
         return jnp.transpose(res, perm)
     return res
+
+
+@_add_consistent.register(Diagonal)
+def _(a, b, n):
+    """Both operands Diagonal at the same n."""
+    assert isinstance(b, Diagonal), (
+        f"_add_consistent[Diagonal]: partner type {type(b).__name__} "
+        f"— promote_formats should have unified to Diagonal."
+    )
+    assert a.n == b.n
+    return Diagonal(a.data + b.data)
+
+
+@_add_consistent.register(ConstantDiagonal)
+def _(a, b, n):
+    """Both operands ConstantDiagonal at the same n. Result CD if both
+    have scalar data, otherwise Diagonal."""
+    assert isinstance(b, ConstantDiagonal), (
+        f"_add_consistent[ConstantDiagonal]: partner type "
+        f"{type(b).__name__} — promote_formats should have unified."
+    )
+    assert a.n == b.n
+    return ConstantDiagonal(a.n, a.data + b.data)
+
+
+from jax._src.interpreters.partial_eval import DynamicJaxprTracer
+
+
+@_add_consistent.register(jax.Array)
+@_add_consistent.register(DynamicJaxprTracer)
+def _(a, b, n):
+    """Both operands dense ndarray (or jit tracer). Plain addition."""
+    assert hasattr(b, 'shape'), (
+        f"_add_consistent[dense]: partner type {type(b).__name__} "
+        f"has no shape — promote should have densified."
+    )
+    return a + b
 
 
 def _add_rule_canonical(invals, traced, n):
