@@ -135,6 +135,25 @@ class BEllpack:
     def n(self):
         return self.in_size
 
+    def is_singleton_row(self) -> bool:
+        """Structural "1-row unbatched BE" predicate: a single output row
+        at the canonical position. Common after `squeeze` of a size-1 out
+        axis (the squeeze is a no-op — we keep the BE in 2D form to
+        preserve sparsity); also produced by `slice` to a width-1 range.
+
+        Doesn't gate on `transposed`: the transpose flag is orthogonal,
+        and call sites that need a specific orientation should AND with
+        `op.transposed` / `not op.transposed` themselves.
+
+        Replaces the 4-condition predicate
+        `out_size == 1 and start_row == 0 and end_row == 1 and n_batch == 0`
+        scattered across the codebase.
+        """
+        return (self.n_batch == 0
+                and self.out_size == 1
+                and self.start_row == 0
+                and self.end_row == 1)
+
     @property
     def nse(self):
         """Number of structural entries per batch element (= nrows * k)."""
@@ -1233,8 +1252,7 @@ def _(op, *, n, **params):
     # the BE unchanged lets downstream rules consume the structural
     # form rather than a dense (n,) vector.
     out_axis = (op.n_batch + 1) if op.transposed else op.n_batch
-    if (op.n_batch == 0 and dimensions == (out_axis,)
-            and op.out_size == 1 and op.start_row == 0 and op.end_row == 1):
+    if op.is_singleton_row() and dimensions == (out_axis,):
         return op
     # T=True: shape (V, *batch, 1). Squeezing the trailing size-1 out
     # axis (`n_batch + 1`) collapses batch into out, producing

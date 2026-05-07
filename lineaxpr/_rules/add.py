@@ -206,7 +206,7 @@ def _tile_1row_bellpack(ep, target_rows):
     by repeating ep.data `target_rows` times along the row axis.
     Returns a BEllpack with start_row=0, end_row=target_rows.
     """
-    assert ep.out_size == 1 and ep.n_batch == 0
+    assert ep.is_singleton_row()
     # k=1: values shape (1,) → (target_rows,) via broadcast.
     # k>=2: values shape (1, k) → (target_rows, k).
     if ep.k == 1:
@@ -559,8 +559,7 @@ def _add_rule(invals, traced, n, **params):
                 invals = tuple(
                     (v.todense()[:, 0]
                      if (t and isinstance(v, BEllpack) and v.transposed
-                         and v.n_batch == 0 and v.out_size == 1
-                         and v.start_row == 0 and v.end_row == 1)
+                         and v.is_singleton_row())
                      else v.todense()
                      if (t and isinstance(v, sparse.BCOO) and v.ndim == 1)
                      else v)
@@ -585,8 +584,7 @@ def _add_rule(invals, traced, n, **params):
                             transposed=True,
                         )
                          if (t and isinstance(v, BEllpack) and v.transposed
-                             and v.n_batch == 0 and v.out_size == 1
-                             and v.start_row == 0 and v.end_row == 1
+                             and v.is_singleton_row()
                              and v.in_size == n
                              and tuple(v.shape) != (n, n))
                          else v)
@@ -1060,9 +1058,7 @@ def _add_rule_canonical(invals, traced, n):
     def _as_1d_bcoo(v):
         if isinstance(v, sparse.BCOO) and v.shape == (n,):
             return v
-        if (isinstance(v, BEllpack) and v.n_batch == 0
-                and v.out_size == 1 and v.start_row == 0
-                and v.end_row == 1):
+        if isinstance(v, BEllpack) and v.is_singleton_row():
             return _be_to_1d_bcoo(v)
         return None
 
@@ -1070,9 +1066,7 @@ def _add_rule_canonical(invals, traced, n):
             and all((isinstance(v, jax.Array) and v.ndim == 1
                      and v.shape[0] == n)
                     or (isinstance(v, sparse.BCOO) and v.shape == (n,))
-                    or (isinstance(v, BEllpack) and v.n_batch == 0
-                        and v.out_size == 1 and v.start_row == 0
-                        and v.end_row == 1)
+                    or (isinstance(v, BEllpack) and v.is_singleton_row())
                     for v in vals)):
         as_bcoo = [_as_1d_bcoo(v) for v in vals]
         if all(b is not None for b in as_bcoo):
@@ -1081,9 +1075,7 @@ def _add_rule_canonical(invals, traced, n):
     def _as_linear_form_row(v):
         if isinstance(v, jax.Array) and v.ndim == 1 and v.shape[0] == n:
             return v
-        if (isinstance(v, BEllpack) and v.n_batch == 0
-                and v.out_size == 1 and v.start_row == 0
-                and v.end_row == 1):
+        if isinstance(v, BEllpack) and v.is_singleton_row():
             # transposed=False: dense (1, n); transposed=True: dense (n, 1).
             d = v.todense()
             return d[0] if not v.transposed else d[:, 0]

@@ -311,9 +311,7 @@ def _(op, *, n, **params):
     # form), but our BE has shape (in, 1).
     full_bd = tuple(params["broadcast_dimensions"])
     full_shape = tuple(params["shape"])
-    if (op.transposed and op.n_batch == 0
-            and op.out_size == 1
-            and op.start_row == 0 and op.end_row == 1
+    if (op.transposed and op.is_singleton_row()
             and len(full_bd) == 1 and full_bd[0] == 0
             and len(full_shape) == 2 and full_shape[0] == op.in_size):
         # Output shape (in_size, N) with bd=(0,) means: tile the
@@ -594,8 +592,7 @@ def _(op, *, n, **params):
     # wrong slot (the new singleton primal axis instead of V's slot)
     # and the structural branches would mis-tile. Sticking plaster:
     # densify and let lax.broadcast_in_dim handle it.
-    if (op.out_size == 1 and op.n_batch == 0
-            and op.start_row == 0 and op.end_row == 1
+    if (op.is_singleton_row()
             and len(full_bd) == 1
             and full_bd[0] != len(full_shape) - 1):
         # Inside-vmap row-vector BE viewed as 1D under jaxpr-frame:
@@ -636,13 +633,11 @@ def _(op, *, n, **params):
 
     # Linear form (aval ()) broadcast to shape (1,): pass through BE row-vector.
     if (broadcast_dimensions == () and tuple(shape) == (1,)
-            and op.n_batch == 0 and op.out_size == 1
-            and op.start_row == 0 and op.end_row == 1):
+            and op.is_singleton_row()):
         return op
 
     # Tile 1-row BEllpack to N-row vector via empty broadcast_dimensions.
-    if (op.n_batch == 0
-            and op.out_size == 1 and op.start_row == 0 and op.end_row == 1
+    if (op.is_singleton_row()
             and broadcast_dimensions == () and len(shape) == 1):
         N = int(shape[0])
         new_values = jnp.broadcast_to(op.data, (N,) + op.data.shape[1:])
@@ -659,9 +654,7 @@ def _(op, *, n, **params):
         )
 
     # Fallback normalisation: BEllpack row-vector (aval ()) with non-trivial bd.
-    if (op.n_batch == 0
-            and op.out_size == 1 and op.start_row == 0 and op.end_row == 1
-            and broadcast_dimensions == ()):
+    if op.is_singleton_row() and broadcast_dimensions == ():
         op_dense = op.todense()[0]
         expected_ndim = len(broadcast_dimensions) + 1
         while op_dense.ndim > expected_ndim and op_dense.shape[0] == 1:
