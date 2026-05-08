@@ -684,16 +684,12 @@ def _add_rule_canonical(invals, traced, n):
         # Partial-match dedup: generalizes same_cols to group bands
         # across operands by cols-equality. Bands in the same group
         # sum their values and emit ONE band instead of len(group).
-        # Strict superset of the same_cols fast path (when every
-        # band matches band-for-band, identical behavior). Caps K
-        # at `K_total ≤ BELLPACK_DEDUP_LIMIT` to bound the O(K²)
-        # cols-equality scan at trace time — beyond that, fall
-        # through to the naive widen below.
-        K_total = sum(v.k for v in vals)
-        if K_total <= BELLPACK_DEDUP_LIMIT:
-            result = _add_be_dedup(vals, first, n)
-            if result is not None:
-                return result
+        # Strict superset of the same_cols fast path (when every band
+        # matches band-for-band, identical behavior). O(K) hash-based
+        # via `col.tobytes()` keys — runs unconditionally.
+        result = _add_be_dedup(vals, first, n)
+        if result is not None:
+            return result
         # Different cols (or dedup found no reduction): widen bands.
         # Values shape for n_batch=0 is (nrows,) for k=1 or (nrows, k)
         # for k>=2; concat along the band axis (axis=1 i.e. the k dim).
