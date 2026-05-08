@@ -24,7 +24,6 @@ from .base import (
     scale_scalar,
     scatter_add_op,
     slice_op,
-    split_op,
     squeeze_op,
 )
 from .dense import _bid_with_extra_batch
@@ -129,9 +128,9 @@ class Diagonal:
 
 def _diag_to_bcoo(n: int, values) -> sparse.BCOO:
     """Convert a length-n diagonal values array to an (n, n) BCOO."""
-    idx = jnp.arange(n)
-    indices = jnp.stack([idx, idx], axis=1)
-    return sparse.BCOO((values, indices), shape=(n, n),
+    idx = np.arange(n)
+    indices = np.stack([idx, idx], axis=1)
+    return sparse.BCOO((values, indices), shape=(n, n),  # pyrefly: ignore [bad-argument-type]
                        indices_sorted=True, unique_indices=True)
 
 
@@ -189,6 +188,23 @@ def _(op, *, n, **params):
             start_row=0, end_row=k_out,
             in_cols=(cols,), data=data_b,
             out_size=k_out, in_size=op.n,
+        )
+    # Axis-1-only slice: see Diagonal rule below for the V-at-0
+    # derivation. CD = c·I, so the data array is just `c` broadcast
+    # to the kept-column count.
+    if (len(starts) == 2
+            and starts[0] == 0 and limits[0] == op.n and strides[0] == 1):
+        s_in, e_in = int(starts[1]), int(limits[1])
+        stride_in = int(strides[1])
+        n_cols = (e_in - s_in + stride_in - 1) // stride_in
+        rows_for_cols = (s_in + np.arange(n_cols, dtype=np.intp)
+                         * stride_in)
+        data = jnp.broadcast_to(jnp.asarray(op.data), (n_cols,))
+        return BEllpack(
+            start_row=0, end_row=n_cols,
+            in_cols=(rows_for_cols,), data=data,
+            out_size=n_cols, in_size=op.n,
+            transposed=True,
         )
     return lax.slice(op.todense(), **params)
 
@@ -555,41 +571,6 @@ def _(op, *, n, start_indices, **params):
     )
 
 
-@split_op.register(ConstantDiagonal)
-@split_op.register(Diagonal)  # pyrefly: ignore [bad-argument-type]
-def _(op, *, n, **params):
-    sizes = params["sizes"]
-    axis = params["axis"]
-    if axis == 0:
-        bcoo = op.to_bcoo() if hasattr(op, 'to_bcoo') else op
-        rows = bcoo.indices[:, 0]
-        out = []
-        start = 0
-        for sz in sizes:
-            end = start + int(sz)
-            in_range = (rows >= start) & (rows < end)
-            new_rows = jnp.where(in_range, rows - start, 0)
-            new_data = jnp.where(in_range, bcoo.data,
-                                  jnp.zeros((), bcoo.data.dtype))
-            new_indices = jnp.stack(
-                [new_rows, bcoo.indices[:, 1]], axis=1
-            )
-            out.append(sparse.BCOO(
-                (new_data, new_indices), shape=(int(sz), bcoo.shape[1])
-            ))
-            start = end
-        return out
-    dense = op.todense()
-    out = []
-    start = 0
-    for sz in sizes:
-        slc = [slice(None)] * dense.ndim
-        slc[axis] = slice(int(start), int(start) + int(sz))
-        out.append(dense[tuple(slc)])
-        start += int(sz)
-    return out
-
-
 @gather_op.register(Diagonal) # pyrefly: ignore [bad-argument-type]
 def _(op, *, n, start_indices, **params):
     dnums = params["dimension_numbers"]
@@ -644,9 +625,9 @@ def _diag_scatter_simple_1d_bcoo(values, n, out_size, scatter_indices):
     `updates.data`; for `ConstantDiagonal` it's `broadcast_to(value, (n,))`.
     """
     out_idx = scatter_indices[..., 0].reshape(-1).astype(jnp.int32)
-    rows = jnp.arange(n, dtype=jnp.int32)
-    bcoo_indices = jnp.stack([rows, out_idx], axis=1)
-    return sparse.BCOO((values, bcoo_indices), shape=(n, out_size),
+    rows = np.arange(n, dtype=jnp.int32)
+    bcoo_indices = np.stack([rows, out_idx], axis=1)
+    return sparse.BCOO((values, bcoo_indices), shape=(n, out_size),  # pyrefly: ignore [bad-argument-type]
                        indices_sorted=True, unique_indices=True)
 
 

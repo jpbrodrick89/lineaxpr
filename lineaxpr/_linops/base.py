@@ -137,10 +137,30 @@ gather_op = singledispatch(_unimplemented("gather_op"))
 scatter_add_op = singledispatch(_unimplemented("scatter_add_op"))
 
 
-@singledispatch
-def split_op(op, *, n, **params) -> "list[LinOpProtocol | sparse.BCOO | jax.Array]":
-    raise NotImplementedError(
-        f"split_op: no registration for {type(op).__name__}. "
-        f"Register the type in dense.py (jax.Array / DynamicJaxprTracer) "
-        f"or in the corresponding LinOp module."
-    )
+def split_op(op, *, n, sizes, axis) -> "list[LinOpProtocol | sparse.BCOO | jax.Array]":
+    """Split `op` along `axis` into pieces of `sizes`.
+
+    Implemented via per-piece unit-stride `slice_op` calls — mirrors
+    JAX's own `_split_lower` (which lowers `lax.split` to N `slice` HLO
+    ops). HLO output is bit-identical to `lax.split_p.bind` modulo
+    metadata strings (verified on SPIN2LS); each LinOp class's
+    `slice_op` rule does the type-aware structural work.
+    """
+    ndim = len(op.shape)
+    if not 0 <= axis < ndim:
+        raise ValueError(
+            f"split_op: axis {axis} out of range for ndim={ndim}")
+    start_indices = [0] * ndim
+    limit_indices = [int(s) for s in op.shape]
+    strides = (1,) * ndim
+    out = []
+    for sz in sizes:
+        limit_indices[axis] = start_indices[axis] + int(sz)
+        out.append(slice_op(
+            op, n=n,
+            start_indices=tuple(start_indices),
+            limit_indices=tuple(limit_indices),
+            strides=strides,
+        ))
+        start_indices[axis] = limit_indices[axis]
+    return out

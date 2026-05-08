@@ -28,7 +28,6 @@ from .base import (
     rev_op,
     scatter_add_op,
     slice_op,
-    split_op,
     squeeze_op,
 )
 
@@ -151,9 +150,3 @@ def _(op, *, n, start_indices, **params):
 def _(updates, *, n, operand, scatter_indices, **params):
     return _slicing.scatter_add_p.bind(
         operand, scatter_indices, updates, **params)
-
-
-@split_op.register(jax.Array)
-@split_op.register(DynamicJaxprTracer)  # pyrefly: ignore [bad-argument-type]
-def _(op, *, n, **params):
-    return lax.split_p.bind(op, **params)

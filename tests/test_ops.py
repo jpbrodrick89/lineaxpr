@@ -12,7 +12,7 @@ import pytest
 from jax.experimental import sparse
 
 from lineaxpr import ConstantDiagonal, Diagonal, BEllpack, Identity
-from lineaxpr._linops import scale_per_out_row, scale_scalar
+from lineaxpr._linops import scale_per_out_row, scale_scalar, split_op
 
 
 # ---------------------------- Identity / ConstantDiagonal -----------------
@@ -113,6 +113,39 @@ def test_diagonal_shape_and_dtype():
     d = Diagonal(jnp.asarray([1.0, 2.0], dtype=jnp.float32))
     assert d.shape[-1] == 2
     assert d.dtype == jnp.float32
+
+
+# ---- split_op on (Constant)Diagonal --------------------------------------
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("sizes", [(2, 3), (1, 2, 2), (5,)])
+def test_diagonal_split(axis, sizes):
+    v = jnp.arange(1.0, sum(sizes) + 1.0)
+    op = Diagonal(v)
+    pieces = split_op(op, n=op.n, sizes=sizes, axis=axis)
+    expected = np.split(np.asarray(op.todense()),
+                        np.cumsum(sizes)[:-1], axis=axis)
+    assert len(pieces) == len(sizes)
+    for got, exp in zip(pieces, expected):
+        np.testing.assert_array_equal(np.asarray(got.todense()), exp)
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("sizes", [(2, 3), (1, 2, 2), (5,)])
+def test_constant_diagonal_split(axis, sizes):
+    op = ConstantDiagonal(sum(sizes), 2.5)
+    pieces = split_op(op, n=op.n, sizes=sizes, axis=axis)
+    expected = np.split(np.asarray(op.todense()),
+                        np.cumsum(sizes)[:-1], axis=axis)
+    assert len(pieces) == len(sizes)
+    for got, exp in zip(pieces, expected):
+        np.testing.assert_array_equal(np.asarray(got.todense()), exp)
+
+
+def test_diagonal_split_unsupported_axis_raises():
+    with pytest.raises(ValueError, match="out of range"):
+        split_op(Diagonal(jnp.arange(4.0)), n=4, sizes=(2, 2), axis=2)
 
 
 # ---------------------------- BEllpack ------------------------------------
