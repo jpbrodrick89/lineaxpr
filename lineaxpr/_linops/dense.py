@@ -13,7 +13,6 @@ recovery special case: a `(n,)`-shaped dense linear-form broadcast to
 from __future__ import annotations
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax._src.interpreters.partial_eval import DynamicJaxprTracer
@@ -150,15 +149,8 @@ def _(op, *, n, start_indices, **params):
 @scatter_add_op.register(jax.Array)
 @scatter_add_op.register(DynamicJaxprTracer)
 def _(updates, *, n, operand, scatter_indices, **params):
-    # Operand is a closure-zero (asserted upstream by the rule). Bind
-    # the scatter_add primitive directly with the original (vmap-shifted)
-    # params — vmap produces this primitive call, so the dnums and other
-    # params are already correct for a V-batched zero canvas of the same
-    # shape as the operand.
     return _slicing.scatter_add_p.bind(
-        jnp.zeros(operand.shape, operand.dtype),
-        scatter_indices, updates, **params,
-    )
+        operand, scatter_indices, updates, **params)
 
 
 @split_op.register(jax.Array)
