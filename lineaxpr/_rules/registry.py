@@ -192,19 +192,6 @@ def _scatter_add_rule(invals, traced, n, **params):
         return None
     dnums = params["dimension_numbers"]
 
-    # vmapped form of scatter_collapsed — strip batch dim from dnums and operand.
-    if (dnums.update_window_dims == (0,)
-            and tuple(dnums.inserted_window_dims) == (1,)
-            and tuple(dnums.scatter_dims_to_operand_dims) == (1,)):
-        dnums = _slicing.ScatterDimensionNumbers(
-            update_window_dims=(),
-            inserted_window_dims=(0,),
-            scatter_dims_to_operand_dims=(0,),
-        )
-        params = dict(params, dimension_numbers=dnums)
-        if hasattr(operand, "shape") and len(operand.shape) > 1 and operand.shape[0] == n:
-            operand = operand[0]
-
     # vmapped 2D point-scatter: vmap adds b as update_window_dim 0 and shifts
     # inserted/scatter dims up by 1.  Convert to base form and fall through.
     # Operand may carry a leading vmap-batch axis of size n on the closure

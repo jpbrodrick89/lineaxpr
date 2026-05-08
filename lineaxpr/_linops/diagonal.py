@@ -635,7 +635,7 @@ def _(op, *, n, padding_value, **params) -> jax.Array:
     return lax.pad(op.todense(), padding_value, **params)
 
 
-def _diag_scatter_simple_1d_bcoo(values, n, operand, scatter_indices):
+def _diag_scatter_simple_1d_bcoo(values, n, out_size, scatter_indices):
     """Emit a `(n, out_size)` BCOO for the simple 1D-scatter pattern:
     each row k of the diagonal updates contributes one entry to the
     output at column `scatter_indices[k]`, with value `values[k]`.
@@ -643,7 +643,6 @@ def _diag_scatter_simple_1d_bcoo(values, n, operand, scatter_indices):
     `values` is the per-row scalar value: for `Diagonal` it's
     `updates.data`; for `ConstantDiagonal` it's `broadcast_to(value, (n,))`.
     """
-    out_size = operand.shape[0]
     out_idx = scatter_indices[..., 0].reshape(-1).astype(jnp.int32)
     rows = jnp.arange(n, dtype=jnp.int32)
     bcoo_indices = jnp.stack([rows, out_idx], axis=1)
@@ -651,15 +650,25 @@ def _diag_scatter_simple_1d_bcoo(values, n, operand, scatter_indices):
                        indices_sorted=True, unique_indices=True)
 
 
-def _is_simple_1d_scatter(dnums, operand, n_updates, n):
-    """Gate for the structural BCOO emit path: scatter_collapsed
-    normalized dnums on a 1D operand, with V matching the diagonal
-    LinOp's n."""
-    return (dnums.update_window_dims == ()
-            and tuple(dnums.inserted_window_dims) == (0,)
-            and tuple(dnums.scatter_dims_to_operand_dims) == (0,)
-            and getattr(operand, "ndim", 0) == 1
-            and n_updates == n)
+def _simple_1d_scatter_out_size(dnums, operand, n_updates, n):
+    """Return `out_size` if dnums + operand match the simple 1D-scatter
+    pattern (vmapped scatter_scalar with V matching the diagonal LinOp's
+    n), else None.
+
+    Accepts both unbatched (1D operand, sd=(0,)) and vmap-shifted
+    (`(n, out_size)` operand, sd=(1,)) forms — they describe the same
+    per-V-row scatter."""
+    if n_updates != n:
+        return None
+    uw = tuple(dnums.update_window_dims)
+    iw = tuple(dnums.inserted_window_dims)
+    sd = tuple(dnums.scatter_dims_to_operand_dims)
+    ndim = getattr(operand, "ndim", 0)
+    if uw == () and iw == (0,) and sd == (0,) and ndim == 1:
+        return operand.shape[0]
+    if uw == (0,) and iw == (1,) and sd == (1,) and ndim == 2:
+        return operand.shape[1]
+    return None
 
 
 @scatter_add_op.register(ConstantDiagonal) # pyrefly: ignore [bad-argument-type]
@@ -671,9 +680,10 @@ def _(updates, *, n, operand, scatter_indices, **params):
     # `(n, out_size)` BCOO directly with n entries — preserves
     # sparsity vs the densify-and-add path.
     dnums = params.get("dimension_numbers")
-    if _is_simple_1d_scatter(dnums, operand, updates.n, n):
+    out_size = _simple_1d_scatter_out_size(dnums, operand, updates.n, n)
+    if out_size is not None:
         values = jnp.broadcast_to(jnp.asarray(updates.data), (n,))
-        return _diag_scatter_simple_1d_bcoo(values, n, operand, scatter_indices)
+        return _diag_scatter_simple_1d_bcoo(values, n, out_size, scatter_indices)
     # Fallback: densify and delegate to the dense scatter_add path.
     return scatter_add_op(
         updates.todense(), n=n, operand=operand,
@@ -687,9 +697,10 @@ def _(updates, *, n, operand, scatter_indices, **params):
     # `updates.data[k]` at the scattered column. Same structure as
     # ConstantDiagonal but per-row values.
     dnums = params.get("dimension_numbers")
-    if _is_simple_1d_scatter(dnums, operand, updates.n, n):
+    out_size = _simple_1d_scatter_out_size(dnums, operand, updates.n, n)
+    if out_size is not None:
         return _diag_scatter_simple_1d_bcoo(
-            updates.data, n, operand, scatter_indices)
+            updates.data, n, out_size, scatter_indices)
     return scatter_add_op(
         updates.todense(), n=n, operand=operand,
         scatter_indices=scatter_indices, **params,

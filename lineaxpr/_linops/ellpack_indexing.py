@@ -166,6 +166,24 @@ def _(op, *, n, start_indices, **params):
 def _(updates, *, n, operand, scatter_indices, **params):
     dnums = params["dimension_numbers"]
 
+    # Strip the V-axis from vmapped scatter_scalar dnums (V at update
+    # axis 0, operand axis 0). The handler body below operates on the
+    # unbatched 1D-operand form; vmap shifts axis numbers in dnums by 1
+    # because of the prepended V batch axis. Done here (not in the rule
+    # body) so each handler owns its own canonicalisation.
+    if (dnums.update_window_dims == (0,)
+            and tuple(dnums.inserted_window_dims) == (1,)
+            and tuple(dnums.scatter_dims_to_operand_dims) == (1,)):
+        from jax._src.lax import slicing as _sl  # noqa: PLC0415
+        dnums = _sl.ScatterDimensionNumbers(
+            update_window_dims=(),
+            inserted_window_dims=(0,),
+            scatter_dims_to_operand_dims=(0,),
+        )
+        params = dict(params, dimension_numbers=dnums)
+        if hasattr(operand, "shape") and len(operand.shape) > 1 and operand.shape[0] == n:
+            operand = operand[0]
+
     # 2D point-scatter: handled via dense fallback in base.
     if (dnums.update_window_dims == ()
             and dnums.inserted_window_dims == (0, 1)

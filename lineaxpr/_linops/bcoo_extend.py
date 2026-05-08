@@ -364,21 +364,27 @@ def _(op: sparse.BCOO, *, n, **params):
 
 @scatter_add_op.register(sparse.BCOO)
 def _(updates: sparse.BCOO, *, n, operand, scatter_indices, **params):
-    # BCOO updates with V at axis 0 (row), sparse axis 1 (out_size).
-    # Caller has already normalised dnums to scatter_collapsed form
-    # (uw=(), iw=(0,), sd=(0,)). Updates' row indices map directly into
-    # `out_idx_flat[updates.indices[:, 0]]`; sparse-axis indices pass
-    # through unchanged. Result is a BCOO over `(out_size, n)`.
+    # Operand is V-batched `(n, out_size)`; updates BCOO has shape
+    # `(K, V)` (sparse axis 0 is the K scatter rows; V at axis -1).
+    # Accept both the unbatched scatter_scalar form and its vmap-shifted
+    # variant (V appears at update_window_dims=(0,), operand axes shift
+    # by 1). Both express the same per-V-row scatter; we map updates'
+    # K-axis indices through `scatter_indices` to land at out_size.
     dnums = params["dimension_numbers"]
-    scatter_collapsed = (
+    unbatched = (
         dnums.update_window_dims == ()
         and dnums.inserted_window_dims == (0,)
         and dnums.scatter_dims_to_operand_dims == (0,)
     )
-    if not scatter_collapsed:
+    vmapped = (
+        dnums.update_window_dims == (0,)
+        and tuple(dnums.inserted_window_dims) == (1,)
+        and tuple(dnums.scatter_dims_to_operand_dims) == (1,)
+    )
+    if not (unbatched or vmapped):
         raise NotImplementedError(f"BCOO scatter-add with unhandled dnums: {dnums}")
+    out_size = operand.shape[1] if vmapped else operand.shape[0]
     out_idx_flat = scatter_indices[..., 0].reshape(-1)
-    out_size = operand.shape[0]
     new_rows = out_idx_flat[updates.indices[:, 0]]
     new_indices = jnp.stack([new_rows, updates.indices[:, 1]], axis=1)
     return sparse.BCOO((updates.data, new_indices), shape=(out_size, n))
