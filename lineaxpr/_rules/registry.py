@@ -190,86 +190,10 @@ def _scatter_add_rule(invals, traced, n, **params):
         return operand
     if not tu:
         return None
-    dnums = params["dimension_numbers"]
-
-    # vmapped 2D point-scatter: vmap adds b as update_window_dim 0 and shifts
-    # inserted/scatter dims up by 1.  Convert to base form and fall through.
-    # Operand may carry a leading vmap-batch axis of size n on the closure
-    # (zero-matrix to scatter into); peel it for the 2D point-scatter pattern
-    # match — same broadcast-across-batch reasoning as the previous block.
-    if (dnums.update_window_dims == (0,)
-            and dnums.inserted_window_dims == (1, 2)
-            and dnums.scatter_dims_to_operand_dims == (1, 2)):
-        if operand.ndim == 3 and int(operand.shape[0]) == n:
-            operand = operand[0]
-        if operand.ndim == 2:
-            dnums = _slicing.ScatterDimensionNumbers(
-                update_window_dims=(),
-                inserted_window_dims=(0, 1),
-                scatter_dims_to_operand_dims=(0, 1),
-            )
-            params = dict(params, dimension_numbers=dnums)
-
-    # 2D point-scatter (HADAMALS-class): inserts updates[k] at
-    # operand[scatter_indices[k,0], scatter_indices[k,1]]. Output has V
-    # at axis 0 (match the rest of the post-vmap V-at-0 chain).
-    if (dnums.update_window_dims == ()
-            and dnums.inserted_window_dims == (0, 1)
-            and dnums.scatter_dims_to_operand_dims == (0, 1)
-            and operand.ndim == 2):
-        if isinstance(updates, LinOpProtocol):
-            # No observed problem hits this. Structural emit would
-            # flatten the LinOp's trailing 2D into a (V, H*W) matrix
-            # and route through a single sparse scatter into BCOO/BE
-            # without densifying — preserves nse for cases where the
-            # downstream consumer keeps sparsity. File an issue with a
-            # minimal repro if you hit this.
-            raise NotImplementedError(
-                f"2D point-scatter with LinOp updates ({type(updates).__name__}) "
-                f"not implemented — only dense updates are exercised. "
-                f"See registry.py:_scatter_add_rule."
-            )
-        out_shape_2d = operand.shape
-        updates_dense = jnp.asarray(updates)
-        si_flat = scatter_indices.reshape(-1, 2)
-        # Updates have V at axis 0 → flatten trailing dims: (V, K).
-        updates_flat = updates_dense.reshape(n, -1)
-        flat_cols = (si_flat[:, 0].astype(jnp.int64) * out_shape_2d[1]
-                     + si_flat[:, 1].astype(jnp.int64))
-        return (jnp.zeros((n, out_shape_2d[0] * out_shape_2d[1]),
-                          updates_flat.dtype)
-                .at[:, flat_cols].add(updates_flat)
-                .reshape((n,) + out_shape_2d))
-
-    scatter_kept = (
-        dnums.update_window_dims == (1,)
-        and dnums.inserted_window_dims == ()
-        and dnums.scatter_dims_to_operand_dims == (0,)
-    )
-
-    # Normalise "kept" form for non-BEllpack updates (BEllpack handles it).
-    if scatter_kept and not isinstance(updates, BEllpack):
-        if isinstance(updates, sparse.BCOO):
-            # No observed problem exercises scatter_kept with BCOO updates.
-            # Structural emit would squeeze axis -2 directly in BCOO indices
-            # (drop the size-1 kept window from the indices column) without
-            # densifying. File an issue with a minimal repro if you hit this.
-            raise NotImplementedError(
-                "scatter_kept with BCOO updates not implemented — would "
-                "squeeze axis -2 structurally in BCOO indices. "
-                "See registry.py:_scatter_add_rule."
-            )
-        updates = jnp.asarray(updates).squeeze(axis=-2)
-        # Rebuild dnums for the collapsed form.
-        from jax._src.lax import slicing as _sl  # noqa: PLC0415
-        dnums = _sl.ScatterDimensionNumbers(
-            update_window_dims=(),
-            inserted_window_dims=(0,),
-            scatter_dims_to_operand_dims=(0,),
-        )
-        params = dict(params, dimension_numbers=dnums)
-
-    # Dispatch to type-specific handler (Dense / BCOO / BEllpack).
+    # Dispatch to type-specific handler. Handlers own their own dnums
+    # canonicalisation (see e.g. BEllpack handler). Dense updates fall
+    # through to `scatter_add_p.bind`, which handles every dnums form
+    # JAX's vmap can produce — no inline reshape work needed.
     return scatter_add_op(
         updates, n=n, operand=operand, scatter_indices=scatter_indices, **params
     )
