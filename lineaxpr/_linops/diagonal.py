@@ -653,12 +653,11 @@ def _simple_1d_scatter_out_size(dnums, operand, n_updates, n):
 
 @scatter_add_op.register(ConstantDiagonal) # pyrefly: ignore [bad-argument-type]
 def _(updates, *, n, operand, scatter_indices, **params):
-    # ConstantDiagonal as scatter updates: typically the seed
-    # Identity flowing through jacrev of indexing primitives (e.g.
-    # `f(x) = x[indices]`). Each output row k contributes
-    # `updates.data` (a scalar) at the scattered column. Emit a
-    # `(n, out_size)` BCOO directly with n entries — preserves
-    # sparsity vs the densify-and-add path.
+    # ConstantDiagonal as scatter updates: typically the seed Identity
+    # flowing through jacrev of indexing primitives (e.g.
+    # `f(x) = x[indices]`). Each output row k contributes `updates.data`
+    # (a scalar) at the scattered column — emit a `(n, out_size)` BCOO
+    # directly with n entries.
     dnums = params.get("dimension_numbers")
     out_size = _simple_1d_scatter_out_size(dnums, operand, updates.n, n)
     if out_size is not None:
@@ -666,8 +665,8 @@ def _(updates, *, n, operand, scatter_indices, **params):
         return _diag_scatter_simple_1d_bcoo(values, n, out_size, scatter_indices)
     raise NotImplementedError(
         f"ConstantDiagonal scatter_add with non-simple-1d dnums {dnums} "
-        f"not implemented — would densify-and-redispatch. Structural emit "
-        f"depends on the specific dnums pattern. "
+        f"not implemented — no observed problem hits this. Structural "
+        f"emit would depend on the specific dnums pattern. "
         f"See diagonal.py:scatter_add_op."
     )
 
@@ -684,7 +683,7 @@ def _(updates, *, n, operand, scatter_indices, **params):
             updates.data, n, out_size, scatter_indices)
     raise NotImplementedError(
         f"Diagonal scatter_add with non-simple-1d dnums {dnums} "
-        f"not implemented — would densify-and-redispatch. Structural emit "
-        f"depends on the specific dnums pattern. "
+        f"not implemented — no observed problem hits this. Structural "
+        f"emit would depend on the specific dnums pattern. "
         f"See diagonal.py:scatter_add_op."
     )

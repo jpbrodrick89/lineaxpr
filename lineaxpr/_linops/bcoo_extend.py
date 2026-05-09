@@ -302,12 +302,12 @@ def _(op: sparse.BCOO, *, n, **params):
 
 @scatter_add_op.register(sparse.BCOO)
 def _(updates: sparse.BCOO, *, n, operand, scatter_indices, **params):
-    # Operand is V-batched `(n, out_size)`; updates BCOO has shape
-    # `(K, V)` (sparse axis 0 is the K scatter rows; V at axis -1).
-    # Accept both the unbatched scatter_scalar form and its vmap-shifted
-    # variant (V appears at update_window_dims=(0,), operand axes shift
-    # by 1). Both express the same per-V-row scatter; we map updates'
-    # K-axis indices through `scatter_indices` to land at out_size.
+    # Updates BCOO has shape `(K, V)` (sparse axis 0 is the K scatter
+    # rows; V at axis -1). Accept both unbatched scatter_scalar dnums
+    # (1D operand, leading axis is out_size) and the vmap-shifted variant
+    # (2D operand `(n, out_size)`, V at axis 0). Both express the same
+    # per-V-row scatter; we map updates' K-axis indices through
+    # `scatter_indices` to land at out_size.
     dnums = params["dimension_numbers"]
     unbatched = (
         dnums.update_window_dims == ()
