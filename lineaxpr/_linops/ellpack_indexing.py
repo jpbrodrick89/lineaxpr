@@ -162,7 +162,27 @@ def _(op, *, n, start_indices, **params):
     return dense[row_idx]
 
 
-@scatter_add_op.register(BEllpack)
+def _be_scatter_remap_to_bcoo(ep, out_idx_flat, out_size):
+    """Convert a single unbatched BE to BCOO and remap its OUT axis
+    through `out_idx_flat`. Output BCOO shape is `(in_size, out_size)`
+    for T=True (V at axis 0) and `(out_size, in_size)` for T=False
+    (V at axis -1)."""
+    bc = ep.to_bcoo()
+    if ep.transposed:
+        # to_bcoo() at T=True produces LOGICAL (V/in, struct/out) layout;
+        # OUT is at index 1 of indices.
+        new_out = out_idx_flat[bc.indices[:, 1]]
+        new_indices = jnp.stack([bc.indices[:, 0], new_out], axis=1)
+        return sparse.BCOO((bc.data, new_indices),
+                           shape=(ep.in_size, out_size))
+    # T=False: canonical (struct/out, in) layout; OUT is at index 0.
+    new_out = out_idx_flat[bc.indices[:, 0]]
+    new_indices = jnp.stack([new_out, bc.indices[:, 1]], axis=1)
+    return sparse.BCOO((bc.data, new_indices),
+                       shape=(out_size, ep.in_size))
+
+
+@scatter_add_op.register(BEllpack)  # pyrefly: ignore [bad-argument-type]
 def _(updates, *, n, operand, scatter_indices, **params):
     dnums = params["dimension_numbers"]
     uw, iw, sd = (dnums.update_window_dims,
@@ -234,131 +254,73 @@ def _(updates, *, n, operand, scatter_indices, **params):
     out_size = (operand.shape[1] if scatter_scalar_vmapped
                 else operand.shape[0])
 
-    # Dense fallback for non-BE updates — unreachable in practice now
-    # that the scatter_kept fallback above raises. Kept as a marker for
-    # any unforeseen path that lands here with non-BE updates.
-    if not isinstance(updates, BEllpack):
-        raise NotImplementedError(
-            f"BE handler reached with non-BE updates ({type(updates).__name__}); "
-            f"unreachable per current analysis. "
-            f"See ellpack_indexing.py:scatter_add_op."
-        )
-
-    # BEllpack batched case.
-    was_transposed = False
+    # Unbatched BE: emit a single remapped BCOO via the helper.
     if updates.n_batch == 0:
-        # `to_bcoo()` is flag-aware: for T=True it produces the LOGICAL
-        # `(V, struct)` view, matching the dense `scatter_add_op`
-        # rule's V-at-0 output convention. For T=False it produces
-        # canonical `(struct, V)` (matches legacy behaviour).
-        was_transposed = updates.transposed
-        updates = updates.to_bcoo()
-    else:
-        from lineaxpr._rules.add import _add_chain  # noqa: PLC0415
-        slices = _bellpack_unbatch(updates)
-        be_pieces = []
-        static_ok = True
-        for b_idx, ep in enumerate(slices):
-            try:
-                out_idx_b = np.asarray(out_idx[b_idx])
-            except (jax.errors.TracerArrayConversionError, TypeError):
-                static_ok = False
-                break
-            nrows_b = ep.nrows
-            if out_idx_b.shape[0] != nrows_b:
-                static_ok = False
-                break
-            unique_out, inverse = np.unique(out_idx_b, return_inverse=True)
-            n_unique = unique_out.shape[0]
-            counts = np.bincount(inverse, minlength=n_unique)
-            contiguous = (
-                n_unique > 0
-                and int(unique_out[-1] - unique_out[0]) + 1 == n_unique
-            )
-            if not (contiguous and int(counts.min()) == int(counts.max())):
-                static_ok = False
-                break
-            dup = int(counts[0])
-            order = np.argsort(inverse, kind="stable").reshape(n_unique, dup)
-            try:
-                new_in_cols: list[ColArr] = []
-                for d in range(dup):
-                    src = order[:, d]
-                    for col in ep.in_cols:
-                        col_np = col
-                        if not isinstance(col_np, np.ndarray):
-                            col_np = np.asarray(col_np)
-                        new_in_cols.append(col_np[src].astype(np.intp))
-            except (jax.errors.TracerArrayConversionError, TypeError):
-                static_ok = False
-                break
-            if ep.k == 1:
-                new_vals = ep.data[order]
-            else:
-                new_vals = ep.data[order].reshape(n_unique, dup * ep.k)
-            start = int(unique_out[0])
-            be_pieces.append(BEllpack(
-                start, start + n_unique, tuple(new_in_cols), new_vals,
-                out_size, ep.in_size,
-                transposed=updates.transposed,
-            ))
-        if static_ok:
-            return _add_chain(be_pieces, n)
-        # Traced indices fallback. For T=True BE input, `to_bcoo()`
-        # produces BCOO at `(in, out)` ordering — the OUT axis is at
-        # index 1 of `indices`. For T=False, OUT is at index 0. Match
-        # the V-at-0 post-vmap BCOO convention by always emitting at
-        # `(in, out)` ordering for T=True inputs (and `(out, in)` for
-        # T=False), and route the scatter through the OUT axis.
-        bcoo_pieces = []
-        for b_idx, ep in enumerate(slices):
-            bc = ep.to_bcoo()
-            if ep.transposed:
-                # `(in, out)` ordering: OUT at axis 1.
-                old_out = bc.indices[:, 1]
-                new_out = out_idx[b_idx][old_out]
-                new_indices = jnp.stack(
-                    [bc.indices[:, 0], new_out], axis=1)
-                new_shape = (updates.in_size, out_size)
-            else:
-                # `(out, in)` ordering: OUT at axis 0.
-                old_out = bc.indices[:, 0]
-                new_out = out_idx[b_idx][old_out]
-                new_indices = jnp.stack(
-                    [new_out, bc.indices[:, 1]], axis=1)
-                new_shape = (out_size, updates.in_size)
-            bcoo_pieces.append(sparse.BCOO(
-                (bc.data, new_indices), shape=new_shape,
-            ))
-        return _bcoo_concat(
-            bcoo_pieces,
-            shape=bcoo_pieces[0].shape if bcoo_pieces
-            else (out_size, updates.in_size),
-        )
+        return _be_scatter_remap_to_bcoo(
+            updates, out_idx.reshape(-1), out_size)
 
-    # BCOO (converted from unbatched BEllpack above). For T=True BE
-    # input, BCOO is at LOGICAL `(V, struct)` layout — axis 1 is
-    # struct, gets remapped via `out_idx`; result is `(V=n, out_size)`
-    # matching the dense path. For T=False input, BCOO is at canonical
-    # `(struct, V)` — axis 0 is struct.
-    if isinstance(updates, sparse.BCOO):
-        out_idx_flat = out_idx.reshape(-1)
-        if was_transposed:
-            v_idx = updates.indices[:, 0]
-            struct_idx = updates.indices[:, 1]
-            new_struct = out_idx_flat[struct_idx]
-            new_indices = jnp.stack([v_idx, new_struct], axis=1)
-            return sparse.BCOO(
-                (updates.data, new_indices), shape=(n, out_size)
-            )
-        new_rows = out_idx_flat[updates.indices[:, 0]]
-        new_indices = jnp.stack([new_rows, updates.indices[:, 1]], axis=1)
-        return sparse.BCOO(
-            (updates.data, new_indices), shape=(out_size, n)
+    # Batched BE: try the static structural BE-pieces concat first
+    # (preserves BE structure when scatter indices are static and form a
+    # contiguous, equal-multiplicity pattern), then fall back to a
+    # per-slice BCOO concat.
+    from lineaxpr._rules.add import _add_chain  # noqa: PLC0415
+    slices = _bellpack_unbatch(updates)
+    be_pieces = []
+    static_ok = True
+    for b_idx, ep in enumerate(slices):
+        try:
+            out_idx_b = np.asarray(out_idx[b_idx])
+        except (jax.errors.TracerArrayConversionError, TypeError):
+            static_ok = False
+            break
+        nrows_b = ep.nrows
+        if out_idx_b.shape[0] != nrows_b:
+            static_ok = False
+            break
+        unique_out, inverse = np.unique(out_idx_b, return_inverse=True)
+        n_unique = unique_out.shape[0]
+        counts = np.bincount(inverse, minlength=n_unique)
+        contiguous = (
+            n_unique > 0
+            and int(unique_out[-1] - unique_out[0]) + 1 == n_unique
         )
-
-    # Plain array fallback.
-    out_idx_flat = out_idx.reshape(-1)
-    flat_updates = jnp.asarray(updates).reshape(-1, n)  # pyrefly: ignore [bad-argument-type]
-    return (jnp.zeros((out_size, n), flat_updates.dtype)
-            .at[out_idx_flat].add(flat_updates))
+        if not (contiguous and int(counts.min()) == int(counts.max())):
+            static_ok = False
+            break
+        dup = int(counts[0])
+        order = np.argsort(inverse, kind="stable").reshape(n_unique, dup)
+        try:
+            new_in_cols: list[ColArr] = []
+            for d in range(dup):
+                src = order[:, d]
+                for col in ep.in_cols:
+                    col_np = col
+                    if not isinstance(col_np, np.ndarray):
+                        col_np = np.asarray(col_np)
+                    new_in_cols.append(col_np[src].astype(np.intp))
+        except (jax.errors.TracerArrayConversionError, TypeError):
+            static_ok = False
+            break
+        if ep.k == 1:
+            new_vals = ep.data[order]
+        else:
+            new_vals = ep.data[order].reshape(n_unique, dup * ep.k)
+        start = int(unique_out[0])
+        be_pieces.append(BEllpack(
+            start, start + n_unique, tuple(new_in_cols), new_vals,
+            out_size, ep.in_size,
+            transposed=updates.transposed,
+        ))
+    if static_ok:
+        return _add_chain(be_pieces, n)
+    # Traced-indices fallback: per-slice BCOO emit + concat.
+    bcoo_pieces = [
+        _be_scatter_remap_to_bcoo(
+            ep, jnp.asarray(out_idx[b_idx]).reshape(-1), out_size)
+        for b_idx, ep in enumerate(slices)
+    ]
+    return _bcoo_concat(
+        bcoo_pieces,
+        shape=bcoo_pieces[0].shape if bcoo_pieces
+        else (out_size, updates.in_size),
+    )
