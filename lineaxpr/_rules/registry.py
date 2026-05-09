@@ -200,10 +200,9 @@ def _scatter_add_rule(invals, traced, n, **params):
     if (dnums.update_window_dims == (0,)
             and dnums.inserted_window_dims == (1, 2)
             and dnums.scatter_dims_to_operand_dims == (1, 2)):
-        if (hasattr(operand, "shape") and len(operand.shape) == 3
-                and int(operand.shape[0]) == n):
+        if operand.ndim == 3 and int(operand.shape[0]) == n:
             operand = operand[0]
-        if hasattr(operand, "ndim") and operand.ndim == 2:
+        if operand.ndim == 2:
             dnums = _slicing.ScatterDimensionNumbers(
                 update_window_dims=(),
                 inserted_window_dims=(0, 1),

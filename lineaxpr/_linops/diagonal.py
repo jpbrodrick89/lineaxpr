@@ -644,10 +644,9 @@ def _simple_1d_scatter_out_size(dnums, operand, n_updates, n):
     uw = dnums.update_window_dims
     iw = dnums.inserted_window_dims
     sd = dnums.scatter_dims_to_operand_dims
-    ndim = getattr(operand, "ndim", 0)
-    if uw == () and iw == (0,) and sd == (0,) and ndim == 1:
+    if uw == () and iw == (0,) and sd == (0,) and operand.ndim == 1:
         return operand.shape[0]
-    if uw == (0,) and iw == (1,) and sd == (1,) and ndim == 2:
+    if uw == (0,) and iw == (1,) and sd == (1,) and operand.ndim == 2:
         return operand.shape[1]
     return None
 

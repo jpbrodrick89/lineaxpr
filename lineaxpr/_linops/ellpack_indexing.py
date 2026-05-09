@@ -181,7 +181,7 @@ def _(updates, *, n, operand, scatter_indices, **params):
             scatter_dims_to_operand_dims=(0,),
         )
         params = dict(params, dimension_numbers=dnums)
-        if hasattr(operand, "shape") and len(operand.shape) > 1 and operand.shape[0] == n:
+        if operand.ndim > 1 and operand.shape[0] == n:
             operand = operand[0]
 
     # 2D point-scatter with BE updates: structurally unreachable. The
