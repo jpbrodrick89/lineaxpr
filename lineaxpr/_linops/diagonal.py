@@ -544,9 +544,9 @@ def _(op, *, n, start_indices, **params):
     # row-select but transposed=True to match the V-at-0 layout.
     sl = params["slice_sizes"]
     point_gather_v_collapsed_T = (
-        tuple(dnums.offset_dims) == (0,)
-        and tuple(dnums.collapsed_slice_dims) == (1,)
-        and tuple(dnums.start_index_map) == (1,)
+        dnums.offset_dims == (0,)
+        and dnums.collapsed_slice_dims == (1,)
+        and dnums.start_index_map == (1,)
         and len(sl) == 2 and sl[0] == op.n and sl[1] == 1
     )
     row_idx = start_indices[..., 0]
@@ -583,9 +583,9 @@ def _(op, *, n, start_indices, **params):
     # V-augmented gather (V at axis 0); see ConstantDiagonal rule above.
     sl = params["slice_sizes"]
     point_gather_v_collapsed_T = (
-        tuple(dnums.offset_dims) == (0,)
-        and tuple(dnums.collapsed_slice_dims) == (1,)
-        and tuple(dnums.start_index_map) == (1,)
+        dnums.offset_dims == (0,)
+        and dnums.collapsed_slice_dims == (1,)
+        and dnums.start_index_map == (1,)
         and len(sl) == 2 and sl[0] == op.n and sl[1] == 1
     )
     row_idx = start_indices[..., 0]
@@ -641,9 +641,9 @@ def _simple_1d_scatter_out_size(dnums, operand, n_updates, n):
     per-V-row scatter."""
     if n_updates != n:
         return None
-    uw = tuple(dnums.update_window_dims)
-    iw = tuple(dnums.inserted_window_dims)
-    sd = tuple(dnums.scatter_dims_to_operand_dims)
+    uw = dnums.update_window_dims
+    iw = dnums.inserted_window_dims
+    sd = dnums.scatter_dims_to_operand_dims
     ndim = getattr(operand, "ndim", 0)
     if uw == () and iw == (0,) and sd == (0,) and ndim == 1:
         return operand.shape[0]

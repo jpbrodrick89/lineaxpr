@@ -316,8 +316,8 @@ def _(updates: sparse.BCOO, *, n, operand, scatter_indices, **params):
     )
     vmapped = (
         dnums.update_window_dims == (0,)
-        and tuple(dnums.inserted_window_dims) == (1,)
-        and tuple(dnums.scatter_dims_to_operand_dims) == (1,)
+        and dnums.inserted_window_dims == (1,)
+        and dnums.scatter_dims_to_operand_dims == (1,)
     )
     if not (unbatched or vmapped):
         raise NotImplementedError(f"BCOO scatter-add with unhandled dnums: {dnums}")

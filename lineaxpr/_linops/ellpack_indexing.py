@@ -86,9 +86,9 @@ def _(op, *, n, start_indices, **params):
     point_gather_v_collapsed_T = (
         op.transposed
         and op.n_batch == 0
-        and tuple(dnums.offset_dims) == (0,)
-        and tuple(dnums.collapsed_slice_dims) == (1,)
-        and tuple(dnums.start_index_map) == (1,)
+        and dnums.offset_dims == (0,)
+        and dnums.collapsed_slice_dims == (1,)
+        and dnums.start_index_map == (1,)
         and len(sl) == 2 and sl[0] == op.in_size and sl[1] == 1
     )
     if not (point_gather_collapsed or point_gather_kept
@@ -172,8 +172,8 @@ def _(updates, *, n, operand, scatter_indices, **params):
     # because of the prepended V batch axis. Done here (not in the rule
     # body) so each handler owns its own canonicalisation.
     if (dnums.update_window_dims == (0,)
-            and tuple(dnums.inserted_window_dims) == (1,)
-            and tuple(dnums.scatter_dims_to_operand_dims) == (1,)):
+            and dnums.inserted_window_dims == (1,)
+            and dnums.scatter_dims_to_operand_dims == (1,)):
         from jax._src.lax import slicing as _sl  # noqa: PLC0415
         dnums = _sl.ScatterDimensionNumbers(
             update_window_dims=(),

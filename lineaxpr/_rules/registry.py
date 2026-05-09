@@ -198,8 +198,8 @@ def _scatter_add_rule(invals, traced, n, **params):
     # (zero-matrix to scatter into); peel it for the 2D point-scatter pattern
     # match — same broadcast-across-batch reasoning as the previous block.
     if (dnums.update_window_dims == (0,)
-            and tuple(dnums.inserted_window_dims) == (1, 2)
-            and tuple(dnums.scatter_dims_to_operand_dims) == (1, 2)):
+            and dnums.inserted_window_dims == (1, 2)
+            and dnums.scatter_dims_to_operand_dims == (1, 2)):
         if (hasattr(operand, "shape") and len(operand.shape) == 3
                 and int(operand.shape[0]) == n):
             operand = operand[0]
