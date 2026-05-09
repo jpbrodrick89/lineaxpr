@@ -665,10 +665,11 @@ def _(updates, *, n, operand, scatter_indices, **params):
     if out_size is not None:
         values = jnp.broadcast_to(jnp.asarray(updates.data), (n,))
         return _diag_scatter_simple_1d_bcoo(values, n, out_size, scatter_indices)
-    # Fallback: densify and delegate to the dense scatter_add path.
-    return scatter_add_op(
-        updates.todense(), n=n, operand=operand,
-        scatter_indices=scatter_indices, **params,
+    raise NotImplementedError(
+        f"ConstantDiagonal scatter_add with non-simple-1d dnums {dnums} "
+        f"not implemented — would densify-and-redispatch. Structural emit "
+        f"depends on the specific dnums pattern. "
+        f"See diagonal.py:scatter_add_op."
     )
 
 
@@ -682,7 +683,9 @@ def _(updates, *, n, operand, scatter_indices, **params):
     if out_size is not None:
         return _diag_scatter_simple_1d_bcoo(
             updates.data, n, out_size, scatter_indices)
-    return scatter_add_op(
-        updates.todense(), n=n, operand=operand,
-        scatter_indices=scatter_indices, **params,
+    raise NotImplementedError(
+        f"Diagonal scatter_add with non-simple-1d dnums {dnums} "
+        f"not implemented — would densify-and-redispatch. Structural emit "
+        f"depends on the specific dnums pattern. "
+        f"See diagonal.py:scatter_add_op."
     )

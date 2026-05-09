@@ -218,8 +218,20 @@ def _scatter_add_rule(invals, traced, n, **params):
             and dnums.inserted_window_dims == (0, 1)
             and dnums.scatter_dims_to_operand_dims == (0, 1)
             and operand.ndim == 2):
+        if isinstance(updates, LinOpProtocol):
+            # No observed problem hits this. Structural emit would
+            # flatten the LinOp's trailing 2D into a (V, H*W) matrix
+            # and route through a single sparse scatter into BCOO/BE
+            # without densifying — preserves nse for cases where the
+            # downstream consumer keeps sparsity. File an issue with a
+            # minimal repro if you hit this.
+            raise NotImplementedError(
+                f"2D point-scatter with LinOp updates ({type(updates).__name__}) "
+                f"not implemented — only dense updates are exercised. "
+                f"See registry.py:_scatter_add_rule."
+            )
         out_shape_2d = operand.shape
-        updates_dense = updates.todense() if isinstance(updates, LinOpProtocol) else jnp.asarray(updates)
+        updates_dense = jnp.asarray(updates)
         si_flat = scatter_indices.reshape(-1, 2)
         # Updates have V at axis 0 → flatten trailing dims: (V, K).
         updates_flat = updates_dense.reshape(n, -1)
@@ -239,9 +251,16 @@ def _scatter_add_rule(invals, traced, n, **params):
     # Normalise "kept" form for non-BEllpack updates (BEllpack handles it).
     if scatter_kept and not isinstance(updates, BEllpack):
         if isinstance(updates, sparse.BCOO):
-            updates = updates.todense().squeeze(axis=-2)
-        else:
-            updates = jnp.asarray(updates).squeeze(axis=-2)
+            # No observed problem exercises scatter_kept with BCOO updates.
+            # Structural emit would squeeze axis -2 directly in BCOO indices
+            # (drop the size-1 kept window from the indices column) without
+            # densifying. File an issue with a minimal repro if you hit this.
+            raise NotImplementedError(
+                "scatter_kept with BCOO updates not implemented — would "
+                "squeeze axis -2 structurally in BCOO indices. "
+                "See registry.py:_scatter_add_rule."
+            )
+        updates = jnp.asarray(updates).squeeze(axis=-2)
         # Rebuild dnums for the collapsed form.
         from jax._src.lax import slicing as _sl  # noqa: PLC0415
         dnums = _sl.ScatterDimensionNumbers(

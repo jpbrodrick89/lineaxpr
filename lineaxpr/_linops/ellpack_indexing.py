@@ -12,7 +12,7 @@ from jax import lax
 import numpy as np
 from jax.experimental import sparse
 
-from .base import LinOpProtocol, gather_op, scatter_add_op
+from .base import gather_op, scatter_add_op
 from .bcoo_extend import _bcoo_concat
 from .ellpack import BEllpack, _bellpack_unbatch, ColArr
 
@@ -184,26 +184,19 @@ def _(updates, *, n, operand, scatter_indices, **params):
         if hasattr(operand, "shape") and len(operand.shape) > 1 and operand.shape[0] == n:
             operand = operand[0]
 
-    # 2D point-scatter: handled via dense fallback in base.
+    # 2D point-scatter with BE updates: structurally unreachable. The
+    # rule body's 2D-point-scatter inline branch matches first (post
+    # operand-strip) and emits dense before dispatch. Kept here as a
+    # marker — if it ever fires, the path was reached via a route we
+    # haven't characterised, and a structural BE→BCOO emit would be
+    # the right fix.
     if (dnums.update_window_dims == ()
             and dnums.inserted_window_dims == (0, 1)
             and dnums.scatter_dims_to_operand_dims == (0, 1)
             and operand.ndim == 2):
-        operand_dense = jnp.asarray(operand)
-        out_shape_2d = operand_dense.shape
-        updates_dense = updates.todense()
-        si_flat = scatter_indices.reshape(-1, 2)
-        updates_flat = updates_dense.reshape(-1, n)
-        flat_rows = (
-            si_flat[:, 0].astype(jnp.int64) * out_shape_2d[1]
-            + si_flat[:, 1].astype(jnp.int64)
-        )
-        out_size_flat = out_shape_2d[0] * out_shape_2d[1]
-        return (
-            jnp.zeros((out_size_flat, n), updates_flat.dtype)
-            .at[flat_rows]
-            .add(updates_flat)
-            .reshape(out_shape_2d + (n,))
+        raise NotImplementedError(
+            "BE 2D point-scatter not implemented — would emit BE/BCOO "
+            "via flat-index reshape. See ellpack_indexing.py:scatter_add_op."
         )
 
     scatter_collapsed = (
@@ -243,20 +236,30 @@ def _(updates, *, n, operand, scatter_indices, **params):
                 batch_shape=new_batch,
             )
         else:
-            updates = updates.todense().squeeze(axis=-2)
-            # Now updates is a plain array — fall through to dense path.
+            # No observed problem hits this fallback. The successful
+            # canonicalisation above produces a fresh BEllpack; this
+            # branch only fires when input shape doesn't match the
+            # canonicalisation pattern. Structural emit would BE→BCOO
+            # without densifying.
+            raise NotImplementedError(
+                "BE scatter_kept canonicalisation fallback not implemented — "
+                "input shape did not match the size-1 out_size pattern. "
+                "Would densify-and-squeeze; structural emit would preserve BE→BCOO. "
+                "See ellpack_indexing.py:scatter_add_op."
+            )
 
     out_idx = scatter_indices[..., 0]
     out_size = operand.shape[0]
 
+    # Dense fallback for non-BE updates — unreachable in practice now
+    # that the scatter_kept fallback above raises. Kept as a marker for
+    # any unforeseen path that lands here with non-BE updates.
     if not isinstance(updates, BEllpack):
-        # Dense fallback (updates was converted above or was BCOO).
-        out_idx_flat = out_idx.reshape(-1)
-        updates_dense = (updates.todense() if isinstance(updates, LinOpProtocol)  # pyrefly: ignore [unsafe-overlap]
-                         else updates)
-        flat_updates = updates_dense.reshape(-1, n)
-        return (jnp.zeros((out_size, n), flat_updates.dtype)
-                .at[out_idx_flat].add(flat_updates))
+        raise NotImplementedError(
+            f"BE handler reached with non-BE updates ({type(updates).__name__}); "
+            f"unreachable per current analysis. "
+            f"See ellpack_indexing.py:scatter_add_op."
+        )
 
     # BEllpack batched case.
     was_transposed = False
