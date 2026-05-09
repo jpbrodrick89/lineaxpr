@@ -165,51 +165,31 @@ def _(op, *, n, start_indices, **params):
 @scatter_add_op.register(BEllpack)
 def _(updates, *, n, operand, scatter_indices, **params):
     dnums = params["dimension_numbers"]
+    uw, iw, sd = (dnums.update_window_dims,
+                  dnums.inserted_window_dims,
+                  dnums.scatter_dims_to_operand_dims)
 
-    # Strip the V-axis from vmapped scatter_scalar dnums (V at update
-    # axis 0, operand axis 0). The handler body below operates on the
-    # unbatched 1D-operand form; vmap shifts axis numbers in dnums by 1
-    # because of the prepended V batch axis. Done here (not in the rule
-    # body) so each handler owns its own canonicalisation.
-    if (dnums.update_window_dims == (0,)
-            and dnums.inserted_window_dims == (1,)
-            and dnums.scatter_dims_to_operand_dims == (1,)):
-        from jax._src.lax import slicing as _sl  # noqa: PLC0415
-        dnums = _sl.ScatterDimensionNumbers(
-            update_window_dims=(),
-            inserted_window_dims=(0,),
-            scatter_dims_to_operand_dims=(0,),
-        )
-        params = dict(params, dimension_numbers=dnums)
-        if operand.ndim > 1 and operand.shape[0] == n:
-            operand = operand[0]
+    # Form detection — handler accepts unbatched scatter_scalar
+    # (operand 1D) and the vmap-shifted variant (operand 2D, V at
+    # axis 0). Both describe the same per-V-row scatter; the only
+    # downstream operand access is `out_size`, picked per-form below.
+    scatter_scalar_unbatched = (uw == () and iw == (0,) and sd == (0,))
+    scatter_scalar_vmapped = (uw == (0,) and iw == (1,) and sd == (1,))
+    scatter_kept = (uw == (1,) and iw == () and sd == (0,))
 
     # 2D point-scatter with BE updates: structurally unreachable. The
-    # rule body's 2D-point-scatter inline branch matches first (post
-    # operand-strip) and emits dense before dispatch. Kept here as a
-    # marker — if it ever fires, the path was reached via a route we
-    # haven't characterised, and a structural BE→BCOO emit would be
-    # the right fix.
-    if (dnums.update_window_dims == ()
-            and dnums.inserted_window_dims == (0, 1)
-            and dnums.scatter_dims_to_operand_dims == (0, 1)
-            and operand.ndim == 2):
+    # rule body's 2D-point-scatter inline branch matches first and
+    # emits dense before dispatch. Kept here as a marker — if it ever
+    # fires, the path was reached via a route we haven't characterised,
+    # and a structural BE→BCOO emit would be the right fix.
+    if (uw == () and iw == (0, 1) and sd == (0, 1)) or (
+            uw == (0,) and iw == (1, 2) and sd == (1, 2)):
         raise NotImplementedError(
             "BE 2D point-scatter not implemented — would emit BE/BCOO "
             "via flat-index reshape. See ellpack_indexing.py:scatter_add_op."
         )
 
-    scatter_collapsed = (
-        dnums.update_window_dims == ()
-        and dnums.inserted_window_dims == (0,)
-        and dnums.scatter_dims_to_operand_dims == (0,)
-    )
-    scatter_kept = (
-        dnums.update_window_dims == (1,)
-        and dnums.inserted_window_dims == ()
-        and dnums.scatter_dims_to_operand_dims == (0,)
-    )
-    if not (scatter_collapsed or scatter_kept):
+    if not (scatter_scalar_unbatched or scatter_scalar_vmapped or scatter_kept):
         raise NotImplementedError(
             f"scatter-add with unhandled dnums: {dnums}")
 
@@ -249,7 +229,11 @@ def _(updates, *, n, operand, scatter_indices, **params):
             )
 
     out_idx = scatter_indices[..., 0]
-    out_size = operand.shape[0]
+    # Operand carries V at axis 0 only in the vmap-shifted scatter_scalar
+    # form; out_size is the trailing axis there. In the unbatched and
+    # scatter_kept forms operand is 1D, so the leading axis is out_size.
+    out_size = (operand.shape[1] if scatter_scalar_vmapped
+                else operand.shape[0])
 
     # Dense fallback for non-BE updates — unreachable in practice now
     # that the scatter_kept fallback above raises. Kept as a marker for
