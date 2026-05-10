@@ -188,6 +188,8 @@ def test_concatenate(seed_kind, in_ax, out_ax):
 #   arr.at[perm].add(x)               uw=(0,)  iw=(1,) sd=(1,)  handled
 #   arr.at[::k].add(x)                uw=(0,)  iw=(1,) sd=(1,)  handled
 #   arr.at[i:j].add(x[:k])            uw=(0,1) iw=()  sd=(1,)   handled
+#   arr.at[idx_2d].add(x[perms_2d])   uw=(0,)  iw=(1,) sd=(1,)  handled
+#                                     (n_batch>=1 updates path)
 #   arr.at[idx].add(rows) on (n,W)    uw=(0,2) iw=(1,) sd=(1,)  NotImpl
 #   arr.at[idx[:,None]]…size-1 kept   (JAX squeezes to above)   —
 #   nested vmap inside lin_fn         uw=(0,1) iw=(2,) sd=(2,)  NotImpl
@@ -233,6 +235,28 @@ def test_scatter_at_stride(seed_kind, in_ax, out_ax):
     y = jnp.linspace(0.1, 1.0, k)
     _check("scatter_at_stride",
            lambda x: jnp.zeros(n).at[::2].add(x),
+           y, seed_kind, in_ax, out_ax)
+
+
+@pytest.mark.parametrize("seed_kind,in_ax,out_ax", GRIDGRID)
+def test_scatter_at_2d_gather_2d_idx(seed_kind, in_ax, out_ax):
+    """`jnp.zeros(N).at[idx_2d].add(x[perms_2d])` — 2D-indexed gather
+    feeding a 2D-indexed scatter. The gather produces BE_T updates with
+    `n_batch=1`, exercising the per-slice BCOO concat fallback in the
+    BE handler (the n_batch>=1 path). Same dnums as scatter_scalar
+    (`uw=(0,) iw=(1,) sd=(1,)`) — the difference is the batched
+    updates form.
+
+    Pre-refactor this went through the now-removed `_add_chain`
+    static-BE-pieces path. The pattern also fires through Hessian
+    extraction; see `test_mixed_flag_be_add_via_scatter_dup` for the
+    Hessian-equivalent."""
+    n = 6
+    y = jnp.linspace(0.1, 1.0, n)
+    perms_2d = np.array([[0, 1, 2], [3, 4, 5]])
+    out_idx_2d = np.array([[1, 2, 3], [4, 5, 6]])
+    _check("scatter_at_2d_gather_2d_idx",
+           lambda x: jnp.zeros(8).at[out_idx_2d].add(x[perms_2d]),
            y, seed_kind, in_ax, out_ax)
 
 
