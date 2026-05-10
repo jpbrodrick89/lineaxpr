@@ -6,7 +6,6 @@ base functions defined in _linops/base.py.
 
 from __future__ import annotations
 
-import jax
 import jax.numpy as jnp
 from jax import lax
 import numpy as np
@@ -189,132 +188,68 @@ def _(updates, *, n, operand, scatter_indices, **params):
                   dnums.inserted_window_dims,
                   dnums.scatter_dims_to_operand_dims)
 
-    # Form detection — handler accepts unbatched scatter_scalar
-    # (operand 1D) and the vmap-shifted variant (operand 2D, V at
-    # axis 0). Both describe the same per-V-row scatter; the only
-    # downstream operand access is `out_size`, picked per-form below.
+    # Form detection — handler accepts:
+    # - scatter_scalar (unbatched / vmap-shifted): scatter one value per
+    #   scatter_indices entry. Operand is 1D or its V-batched (n, out_size).
+    # - kept-window single-shot (unbatched / vmap-shifted): a single
+    #   start index plus a kept window of size K. Mathematically a
+    #   contiguous-range scatter_scalar — synthesise out_idx via
+    #   `start + arange(K)`. Lowered from `arr.at[i:j].add(...)`.
     scatter_scalar_unbatched = (uw == () and iw == (0,) and sd == (0,))
     scatter_scalar_vmapped = (uw == (0,) and iw == (1,) and sd == (1,))
-    scatter_kept = (uw == (1,) and iw == () and sd == (0,))
+    kept_single_shot_unbatched = (uw == (0,) and iw == () and sd == (0,))
+    kept_single_shot_vmapped = (uw == (0, 1) and iw == () and sd == (1,))
 
-    # 2D point-scatter with BE updates: no observed problem hits this.
-    # Would need a structural BE→BCOO emit via flat-index reshape.
-    if (uw == () and iw == (0, 1) and sd == (0, 1)) or (
-            uw == (0,) and iw == (1, 2) and sd == (1, 2)):
+    handled = (scatter_scalar_unbatched or scatter_scalar_vmapped
+               or kept_single_shot_unbatched or kept_single_shot_vmapped)
+    if not handled:
         raise NotImplementedError(
-            "BE 2D point-scatter not implemented — would emit BE/BCOO "
-            "via flat-index reshape. See ellpack_indexing.py:scatter_add_op."
+            f"BE scatter-add: unhandled dnums {dnums}. "
+            f"Aspirational targets: 2D point-scatter "
+            f"(uw=(), iw=(0,1), sd=(0,1) — HADAMALS-class for BE updates), "
+            f"multi-element kept-window scatter "
+            f"(uw=(0,?), iw=(1,), sd=(1,) — `arr.at[idx].add(rows)` on 2D op), "
+            f"double-vmapped scatter from nested vmap "
+            f"(uw=(0,1), iw=(2,), sd=(2,) — would need batched-BCOO output). "
+            f"See ellpack_indexing.py:scatter_add_op."
         )
 
-    if not (scatter_scalar_unbatched or scatter_scalar_vmapped or scatter_kept):
-        raise NotImplementedError(
-            f"scatter-add with unhandled dnums: {dnums}")
+    # Operand carries V at axis 0 only in the vmap-shifted forms;
+    # out_size is the trailing axis there. In the unbatched forms
+    # operand is 1D, so the leading axis is out_size.
+    vmapped = scatter_scalar_vmapped or kept_single_shot_vmapped
+    out_size = operand.shape[1] if vmapped else operand.shape[0]
 
-    # Canonicalise the "kept" form by squeezing the trailing size-1 axis.
-    if scatter_kept:
-        if (updates.out_size == 1
-                and updates.start_row == 0
-                and updates.end_row == 1
-                and len(updates.batch_shape) >= 1):
-            inner = updates.batch_shape[-1]
-            new_batch = updates.batch_shape[:-1]
-            squeezed_cols = tuple(
-                c.reshape(c.shape[:-1]) for c in updates.in_cols
-            )
-            if updates.k == 1:
-                new_values = updates.data.reshape(updates.data.shape[:-1])
-            else:
-                shape = updates.data.shape
-                new_values = updates.data.reshape(shape[:-2] + shape[-1:])
-            updates = BEllpack(
-                start_row=0, end_row=inner,
-                in_cols=squeezed_cols, data=new_values,
-                out_size=inner, in_size=updates.in_size,
-                batch_shape=new_batch,
-            )
-        else:
-            # No observed problem hits this fallback. The successful
-            # canonicalisation above produces a fresh BEllpack; this
-            # branch only fires when input shape doesn't match the
-            # canonicalisation pattern. Structural emit would BE→BCOO
-            # without densifying.
-            raise NotImplementedError(
-                "BE scatter_kept canonicalisation fallback not implemented — "
-                "input shape did not match the size-1 out_size pattern. "
-                "Would densify-and-squeeze; structural emit would preserve BE→BCOO. "
-                "See ellpack_indexing.py:scatter_add_op."
-            )
+    # Synthesise per-row output positions: scatter_scalar gathers from
+    # scatter_indices; kept-window single-shot emits a contiguous range
+    # `start + arange(K)` where K = updates.out_size. For the n_batch>=1
+    # case, scatter_indices may itself carry a per-slice axis — handled
+    # below per-slice. For the n_batch=0 case, scatter_indices is 1D
+    # (or scalar-with-extra-axis) and we use the global flat form.
+    def _out_idx_for_slice(idx_slice, k):
+        """Per-slice scatter-position vector."""
+        if scatter_scalar_unbatched or scatter_scalar_vmapped:
+            return idx_slice[..., 0].reshape(-1)
+        # kept-window single-shot: one start + arange(k).
+        start = idx_slice.reshape(-1)[0]
+        return start + jnp.arange(k, dtype=idx_slice.dtype)
 
-    out_idx = scatter_indices[..., 0]
-    # Operand carries V at axis 0 only in the vmap-shifted scatter_scalar
-    # form; out_size is the trailing axis there. In the unbatched and
-    # scatter_kept forms operand is 1D, so the leading axis is out_size.
-    out_size = (operand.shape[1] if scatter_scalar_vmapped
-                else operand.shape[0])
-
-    # Unbatched BE: emit a single remapped BCOO via the helper.
     if updates.n_batch == 0:
         return _be_scatter_remap_to_bcoo(
-            updates, out_idx.reshape(-1), out_size)
+            updates, _out_idx_for_slice(scatter_indices, updates.out_size),
+            out_size)
 
-    # Batched BE: try the static structural BE-pieces concat first
-    # (preserves BE structure when scatter indices are static and form a
-    # contiguous, equal-multiplicity pattern), then fall back to a
-    # per-slice BCOO concat.
-    from lineaxpr._rules.add import _add_chain  # noqa: PLC0415
+    # n_batch >= 1: per-slice BCOO emit + concat. Replaces the prior
+    # static-BE-pieces path (which used `_add_chain` for a structural BE
+    # output) with a uniform BCOO concat. The static path required
+    # contiguous-and-equal-multiplicity scatter indices per slice (a
+    # narrow pattern) and the BE-output advantage hasn't proven decisive
+    # in benchmarks; BCOO is simpler and covers all cases.
     slices = _bellpack_unbatch(updates)
-    be_pieces = []
-    static_ok = True
-    for b_idx, ep in enumerate(slices):
-        try:
-            out_idx_b = np.asarray(out_idx[b_idx])
-        except (jax.errors.TracerArrayConversionError, TypeError):
-            static_ok = False
-            break
-        nrows_b = ep.nrows
-        if out_idx_b.shape[0] != nrows_b:
-            static_ok = False
-            break
-        unique_out, inverse = np.unique(out_idx_b, return_inverse=True)
-        n_unique = unique_out.shape[0]
-        counts = np.bincount(inverse, minlength=n_unique)
-        contiguous = (
-            n_unique > 0
-            and int(unique_out[-1] - unique_out[0]) + 1 == n_unique
-        )
-        if not (contiguous and int(counts.min()) == int(counts.max())):
-            static_ok = False
-            break
-        dup = int(counts[0])
-        order = np.argsort(inverse, kind="stable").reshape(n_unique, dup)
-        try:
-            new_in_cols: list[ColArr] = []
-            for d in range(dup):
-                src = order[:, d]
-                for col in ep.in_cols:
-                    col_np = col
-                    if not isinstance(col_np, np.ndarray):
-                        col_np = np.asarray(col_np)
-                    new_in_cols.append(col_np[src].astype(np.intp))
-        except (jax.errors.TracerArrayConversionError, TypeError):
-            static_ok = False
-            break
-        if ep.k == 1:
-            new_vals = ep.data[order]
-        else:
-            new_vals = ep.data[order].reshape(n_unique, dup * ep.k)
-        start = int(unique_out[0])
-        be_pieces.append(BEllpack(
-            start, start + n_unique, tuple(new_in_cols), new_vals,
-            out_size, ep.in_size,
-            transposed=updates.transposed,
-        ))
-    if static_ok:
-        return _add_chain(be_pieces, n)
-    # Traced-indices fallback: per-slice BCOO emit + concat.
     bcoo_pieces = [
         _be_scatter_remap_to_bcoo(
-            ep, jnp.asarray(out_idx[b_idx]).reshape(-1), out_size)
+            ep, _out_idx_for_slice(scatter_indices[b_idx], ep.out_size),
+            out_size)
         for b_idx, ep in enumerate(slices)
     ]
     return _bcoo_concat(
