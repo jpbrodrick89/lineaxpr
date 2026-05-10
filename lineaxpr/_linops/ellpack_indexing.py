@@ -198,9 +198,7 @@ def _(updates, *, n, operand, scatter_indices, **params):
     scatter_kept = (uw == (1,) and iw == () and sd == (0,))
 
     # 2D point-scatter with BE updates: no observed problem hits this.
-    # Dense updates flow to the dense handler's `scatter_add_p.bind`
-    # natively; BE updates would need a structural BE→BCOO emit via
-    # flat-index reshape. Marker for future implementation.
+    # Would need a structural BE→BCOO emit via flat-index reshape.
     if (uw == () and iw == (0, 1) and sd == (0, 1)) or (
             uw == (0,) and iw == (1, 2) and sd == (1, 2)):
         raise NotImplementedError(

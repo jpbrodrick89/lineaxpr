@@ -176,6 +176,78 @@ def test_concatenate(seed_kind, in_ax, out_ax):
            y, seed_kind, in_ax, out_ax)
 
 
+# ---------------------------------------------------------------------------
+# Scatter-add via `arr.at[...].add(...)` — patterns plausible from
+# user-written linear functions. The BE scatter_add handler's input
+# space depends entirely on which dnums forms JAX emits, and what
+# updates type flows in. Findings (probed empirically):
+#
+#   pattern                           dnums (post-vmap)         status
+#   ────────────────────────────────  ────────────────────────  ───────
+#   arr.at[idx].add(x[idx2])          uw=(0,)  iw=(1,) sd=(1,)  handled
+#   arr.at[i:j].add(x[:k])            uw=(0,1) iw=()  sd=(1,)   NotImpl
+#   arr.at[idx].add(rows) on (n,W)    uw=(0,2) iw=(1,) sd=(1,)  NotImpl
+#   arr.at[idx[:,None]]…size-1 kept   (JAX squeezes to above)   —
+#
+# Under vmap, only scatter_scalar fires successfully today. The two
+# kept-window variants both raise NotImplementedError on form detection.
+# The BE handler's `scatter_kept` gate (uw=(1,) iw=() sd=(0,)) matches
+# none of these — it would only fire from direct `lax.scatter_add` or
+# non-vmapped `sparsify`. Likely dead in the materialize/jacrev/jacfwd
+# flow; candidate for removal once verified.
+
+@pytest.mark.parametrize("seed_kind,in_ax,out_ax", GRIDGRID)
+def test_scatter_at_idx_scalar(seed_kind, in_ax, out_ax):
+    """`arr.at[idx].add(x[idx2])` — vmapped scatter_scalar with BE_T(k=1)
+    updates. The dominant pattern in the sif2jax sweep (CMPC/DUAL class)."""
+    n = 6
+    y = jnp.linspace(0.1, 1.0, n)
+    out_idx = jnp.array([1, 3, 5])
+    in_idx = jnp.array([0, 2, 4])
+    _check("scatter_at_idx_scalar",
+           lambda x: jnp.zeros(n).at[out_idx].add(x[in_idx]),
+           y, seed_kind, in_ax, out_ax)
+
+
+@pytest.mark.parametrize("seed_kind,in_ax,out_ax", GRIDGRID)
+@pytest.mark.xfail(strict=True, reason=(
+    "Static-slice scatter (uw=(0,1) iw=() sd=(1,) post-vmap — single-shot "
+    "kept-window) is not implemented in the BE handler. Updates flow in "
+    "as BE from upstream slicing of the Identity seed; the form-detection "
+    "doesn't accept this dnums shape. Enhancement target."
+))
+def test_scatter_at_static_slice(seed_kind, in_ax, out_ax):
+    """`arr.at[i:j].add(x[:k])` — static slice. JAX lowers via
+    scatter_add with kept dnums (uw=(0,) iw=() sd=(0,)) on a 1D operand;
+    vmap shifts to uw=(0,1) iw=() sd=(1,)."""
+    n = 6
+    y = jnp.linspace(0.1, 1.0, n)
+    _check("scatter_at_static_slice",
+           lambda x: jnp.zeros(n).at[1:4].add(x[:3]),
+           y, seed_kind, in_ax, out_ax)
+
+
+@pytest.mark.parametrize("seed_kind,in_ax,out_ax", GRIDGRID)
+@pytest.mark.xfail(strict=True, reason=(
+    "Multi-element kept-window scatter (uw=(0,2) iw=(1,) sd=(1,)) is "
+    "not implemented in the BE handler — fires NotImplementedError. "
+    "Documented as an enhancement target; see ellpack_indexing.py."
+))
+def test_scatter_at_idx_2d_kept(seed_kind, in_ax, out_ax):
+    """`arr.at[idx].add(rows)` with operand shape `(n, W)` and rows
+    shape `(K, W)` — a kept window of size W>1 along axis 1. Under
+    vmap this produces uw=(0, 2) iw=(1,) sd=(1,) which the BE handler
+    does not currently accept."""
+    n = 6
+    y = jnp.linspace(0.1, 1.0, n)
+    out_idx = jnp.array([1, 3, 5])
+    _check("scatter_at_idx_2d_kept",
+           lambda x: jnp.zeros((n, 2)).at[out_idx].add(x[:6].reshape(3, 2)).flatten(),
+           y, seed_kind, in_ax, out_ax)
+
+
+# ---------------------------------------------------------------------------
+
 @pytest.mark.parametrize("seed_kind,in_ax,out_ax", GRIDGRID)
 def test_broadcast_in_dim_leading_size2(seed_kind, in_ax, out_ax):
     """1D → 2D leading-axis size-2 expansion. Vmap'd: 2D → 3D."""
