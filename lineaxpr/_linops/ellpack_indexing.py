@@ -288,14 +288,20 @@ def _be_scatter_remap_to_bcoo(ep, out_idx_flat, out_size):
 # Dnums forms the BE scatter_add handler recognises. Each entry maps
 # (uw, iw, sd) → (`kept_single`, `vmapped`). For unhandled forms we
 # raise with the aspirational targets listed.
+#
+# T-flag invariant for vmapped forms: the dnums describe the dense
+# view of `updates`. `uw=(0,)` or `(0, 1)` places V at axis 0 of the
+# dense view, which corresponds to `updates.transposed=True` in BE
+# (V-at-axis-0 convention). A T=False BE has V at axis -1 instead —
+# inconsistent with vmap-shifted dnums. Asserted in the handler.
 _BE_SCATTER_FORMS = {
     # scatter_scalar:        scatter one scalar per index position.
     ((),     (0,),    (0,)):    (False, False),  # unbatched
-    ((0,),   (1,),    (1,)):    (False, True),   # vmap-shifted
+    ((0,),   (1,),    (1,)):    (False, True),   # vmap-shifted; T=True
     # kept-window single-shot: one start index + a kept window of size
     # K. `start + arange(K)` is the synthesised output range.
     ((0,),   (),      (0,)):    (True,  False),  # unbatched
-    ((0, 1), (),      (1,)):    (True,  True),   # vmap-shifted
+    ((0, 1), (),      (1,)):    (True,  True),   # vmap-shifted; T=True
 }
 
 
@@ -318,15 +324,30 @@ def _(updates, *, n, operand, scatter_indices, **params):
         )
     kept_single, vmapped = _BE_SCATTER_FORMS[form]
 
+    # Vmap-shifted dnums require V at axis 0 of the dense view of
+    # `updates` — i.e. T=True. T=False would put V at axis -1, which
+    # the dnums don't describe. JAX's vmap canonicalises to T=True
+    # before reaching scatter_add, but assert defensively so a future
+    # upstream rule change that drops the flag surfaces here rather
+    # than producing silently-wrong output.
+    if vmapped and not updates.transposed:
+        raise NotImplementedError(
+            f"BE scatter-add (vmapped form) requires updates.transposed=True; "
+            f"got T=False. dnums={dnums}. Upstream rule may have dropped the "
+            f"flag — see CLAUDE.md memory `BE_T + BE_F is a code smell`."
+        )
+
     # `out_size` is operand's primal axis. In vmap-shifted forms V sits
     # at axis 0 and out_size is the trailing axis; otherwise operand is
     # 1D and out_size is the (only) axis.
     out_size = operand.shape[1] if vmapped else operand.shape[0]
 
-    # Normalise concrete jax.Array → np.ndarray so the structural path
-    # sees a static input. Tracers fall through unchanged (BCOO).
-    if isinstance(scatter_indices, jax.Array) and not isinstance(
-            scatter_indices, jax.core.Tracer):
+    # Anything that isn't a tracer is concrete (np.ndarray or concrete
+    # jax.Array). Materialise to np.ndarray so the structural path's
+    # np ops (unique, bincount, argsort) work uniformly. `np.asarray`
+    # is a no-op on np.ndarray and a cheap host view on concrete
+    # jax.Array (no-op on CPU).
+    if not isinstance(scatter_indices, jax.core.Tracer):
         scatter_indices = np.asarray(scatter_indices)
     # Flatten n_batch>1 leading axes on scatter_indices to a single B.
     if updates.n_batch > 1:
