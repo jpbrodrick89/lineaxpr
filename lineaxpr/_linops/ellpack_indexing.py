@@ -211,9 +211,9 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     band axis. Output has `k = B * updates.k * dup` bands at rows
     `[start, start + K)`.
 
-    Works on `updates.data` / `updates.in_cols` directly. Leading
-    n_batch axes are flattened to a single axis of size `B` inside
-    the helper.
+    Works on `updates.data` / `updates.in_cols` directly (no
+    `_bellpack_unbatch`). Expects `updates.n_batch <= 1` — asserted
+    upstream in the handler.
 
     Why flatten and not reduce_sum across `(B, dup)`: each band
     carries its own `in_col` and they're generally different —
@@ -222,16 +222,10 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     B, K, dup = order_stack.shape
     ep_k = updates.k
     k_out = B * dup * ep_k
-    n_batch = updates.n_batch
 
-    # Normalise data to (B, nrows[, ep_k]). n_batch=0 prepends size-1
-    # batch axis; n_batch>1 flattens the leading batch dims.
-    if n_batch == 0:
-        data_b = updates.data[None]
-    elif n_batch == 1:
-        data_b = updates.data
-    else:
-        data_b = updates.data.reshape((B,) + updates.data.shape[n_batch:])
+    # Normalise data to (B, nrows[, ep_k]). n_batch=0 prepends a size-1
+    # batch axis; n_batch=1 passes through unchanged.
+    data_b = updates.data if updates.n_batch == 1 else updates.data[None]
 
     # Data: one fancy-gather → transpose+flatten band dims.
     batch_idx = jnp.arange(B)[:, None, None]
@@ -250,12 +244,8 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
             src = order_stack[b, :, d]
             for col in updates.in_cols:
                 col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
-                if col_np.ndim == 1:
-                    new_in_cols.append(col_np[src].astype(np.intp))
-                else:
-                    if n_batch > 1:
-                        col_np = col_np.reshape((B,) + col_np.shape[n_batch:])
-                    new_in_cols.append(col_np[b, src].astype(np.intp))
+                gathered_col = col_np[src] if col_np.ndim == 1 else col_np[b, src]
+                new_in_cols.append(gathered_col.astype(np.intp))
 
     return BEllpack(
         start_row=start, end_row=start + K,
@@ -318,8 +308,13 @@ def _(updates, *, n, operand, scatter_indices, **params):
             f"(uw=(), iw=(0,1), sd=(0,1) — HADAMALS-class for BE updates), "
             f"multi-element kept-window scatter "
             f"(uw=(0,?), iw=(1,), sd=(1,) — `arr.at[idx].add(rows)` on 2D op), "
-            f"double-vmapped scatter from nested vmap "
-            f"(uw=(0,1), iw=(2,), sd=(2,) — would need batched-BCOO output). "
+            f"nested-vmap scatter (e.g. uw=(0,1) iw=(2,) sd=(2,) — the "
+            f"parametric form generalises trivially but the semantics split "
+            f"on `operand.ndim`: when operand carries the inner batch axis "
+            f"(operand.ndim > len(sd) + (1 if T else 0)) each batch scatters "
+            f"independently and the build must PRESERVE batch_shape in the "
+            f"output BE; our current build collapses batches into bands, "
+            f"only correct when operand has no extra batch axes). "
             f"See ellpack_indexing.py:scatter_add_op."
         )
     kept_single, vmapped = _BE_SCATTER_FORMS[form]
@@ -349,11 +344,22 @@ def _(updates, *, n, operand, scatter_indices, **params):
     # jax.Array (no-op on CPU).
     if not isinstance(scatter_indices, jax.core.Tracer):
         scatter_indices = np.asarray(scatter_indices)
-    # Flatten n_batch>1 leading axes on scatter_indices to a single B.
+
+    # Our form table only matches 0-1 V-layer dnums (`uw=(0,)` or
+    # `uw=(0,1)`); nested-vmap dnums with more V layers raise NotImpl
+    # above. Within those forms, updates.n_batch can be 0 (no scatter
+    # batching) or 1 (one scatter-dim batch axis, e.g. _SYN_SCATTER_COMPACT_DUP
+    # with B = perms.shape[0]). n_batch >= 2 would mean multiple
+    # scatter-dim batch axes (plausible from e.g. 2D-perms-then-sum
+    # patterns) and isn't observed in any current test or in the sweep.
     if updates.n_batch > 1:
-        B = int(np.prod(updates.batch_shape))
-        scatter_indices = scatter_indices.reshape(
-            (B,) + scatter_indices.shape[updates.n_batch:])
+        raise NotImplementedError(
+            f"BE scatter-add with updates.n_batch={updates.n_batch} > 1 "
+            f"not observed in practice. Build path supports it via flatten "
+            f"if needed; restore by reshaping scatter_indices and updates "
+            f"leading n_batch axes to a single batch of size "
+            f"prod(batch_shape). See ellpack_indexing.py:scatter_add_op."
+        )
 
     # Per-slice output-position array (*batch, K):
     #   scatter_scalar:           idx[..., 0]
