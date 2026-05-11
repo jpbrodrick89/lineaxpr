@@ -162,103 +162,100 @@ def _(op, *, n, start_indices, **params):
     return dense[row_idx]
 
 
-def _detect_contiguous_equal_mult(idx_np, *, unique_hint=False):
-    """If `idx_np` (1D) maps to a contiguous output range
-    `[start, start + K)` with the same multiplicity `dup` at every
-    unique position, return `(start, K, dup, order)` where `order` is
-    shape `(K, dup)` and `order[r, d]` is the source row that
-    contributes the d-th hit to output row `start + r`. Else None.
+def _detect_be_structure(idx_2d, *, unique_hint=False):
+    """Check if every row of `idx_2d` (shape `(B, K)`) maps to the SAME
+    contiguous range `[start, start + K_unique)` with the SAME
+    multiplicity `dup` per position. Return `(start, K_unique, dup,
+    order_stack)` where `order_stack[b, r, d]` is the source row in
+    slice b contributing the d-th hit to output row `start + r`. Else
+    return None.
 
     `unique_hint=True` skips the equal-mult check (dup=1 by hypothesis)
-    and uses min/max + argsort instead of np.unique + np.bincount —
-    valid when the caller knows indices are unique (e.g. scatter_add
-    with `unique_indices=True`, or our synthesised kept-window
-    single-shot indices `start + arange(K)`)."""
-    if idx_np.size == 0:
+    and uses a vectorised min/max + argsort across all rows — valid
+    when the caller knows indices are unique (eqn-level
+    `unique_indices=True` or our synthesised `start + arange(K)`)."""
+    if idx_2d.size == 0:
         return None
     if unique_hint:
-        K = int(idx_np.shape[0])
-        idx_min = int(idx_np.min())
-        # Unique + (max - min + 1 == K) ⇒ values are exactly [min, min+K).
-        if int(idx_np.max()) - idx_min + 1 != K:
+        K = idx_2d.shape[1]
+        mins = idx_2d.min(axis=1)
+        maxs = idx_2d.max(axis=1)
+        # Same start + same coverage range across all rows ⇒ structural.
+        if not ((mins == mins[0]).all() and (maxs - mins + 1 == K).all()):
             return None
-        order = np.argsort(idx_np, kind="stable").reshape(K, 1)
-        return idx_min, K, 1, order
-    unique_out, inverse = np.unique(idx_np, return_inverse=True)
-    K = int(unique_out.shape[0])
-    if int(unique_out[-1] - unique_out[0]) + 1 != K:
-        return None  # not contiguous
-    counts = np.bincount(inverse, minlength=K)
-    if int(counts.min()) != int(counts.max()):
-        return None  # unequal multiplicity
-    dup = int(counts[0])
-    order = np.argsort(inverse, kind="stable").reshape(K, dup)
-    return int(unique_out[0]), K, dup, order
+        order_stack = np.argsort(idx_2d, axis=1, kind="stable")[..., None]
+        return int(mins[0]), K, 1, order_stack
+    # General path: per-row np.unique. No batched equivalent.
+    rows = []
+    for row in idx_2d:
+        unique_out, inverse = np.unique(row, return_inverse=True)
+        K_b = int(unique_out.shape[0])
+        if int(unique_out[-1] - unique_out[0]) + 1 != K_b:
+            return None  # not contiguous
+        counts = np.bincount(inverse, minlength=K_b)
+        if int(counts.min()) != int(counts.max()):
+            return None  # unequal multiplicity
+        dup_b = int(counts[0])
+        rows.append((int(unique_out[0]), K_b, dup_b,
+                     np.argsort(inverse, kind="stable").reshape(K_b, dup_b)))
+    if len({r[:3] for r in rows}) != 1:
+        return None  # slices disagree
+    start, K_unique, dup, _ = rows[0]
+    order_stack = np.stack([r[3] for r in rows], axis=0)
+    return start, K_unique, dup, order_stack
 
 
-def _be_merge_static(updates, orders, start, K, dup, out_size):
-    """Build the single merged BE from `updates` using static per-slice
-    `orders` (each shape `(K, dup)`). Output:
-    `start_row=start, end_row=start+K, k = B * updates.k * dup` bands
-    where `B = len(orders) = prod(updates.batch_shape)` (1 for n_batch=0).
+def _be_build_from_order_stack(updates, order_stack, start, out_size):
+    """Build the merged BE: gather `updates`' rows via `order_stack`
+    (shape `(B, K, dup)`), flatten the `(B, dup)` shuffle into the
+    band axis. Output has `k = B * updates.k * dup` bands at rows
+    `[start, start + K)`.
 
-    Works directly on `updates.data` / `updates.in_cols` — no per-slice
-    BE construction or `_bellpack_unbatch` call. Handles arbitrary
-    n_batch by flattening leading batch axes upfront.
+    Works on `updates.data` / `updates.in_cols` directly. Leading
+    n_batch axes are flattened to a single axis of size `B` inside
+    the helper.
 
-    Note: we *flatten* the (B, dup) gather into separate bands rather
-    than *reduce_sum* across them, because each band carries its own
-    `in_col` and they're generally different — collapsing via sum would
-    be mathematically wrong unless in_cols happened to match (which
-    generally they don't)."""
+    Why flatten and not reduce_sum across `(B, dup)`: each band
+    carries its own `in_col` and they're generally different —
+    summing would only be correct if in_cols matched, which they
+    don't in general."""
+    B, K, dup = order_stack.shape
     ep_k = updates.k
-    B = len(orders)
-    k_out = B * ep_k * dup
+    k_out = B * dup * ep_k
     n_batch = updates.n_batch
 
-    # Flatten leading batch axes to a single axis of size B for both
-    # data and any batched in_cols. n_batch=0 passes through unchanged.
+    # Normalise data to (B, nrows[, ep_k]). n_batch=0 prepends size-1
+    # batch axis; n_batch>1 flattens the leading batch dims.
     if n_batch == 0:
-        data = updates.data  # (nrows[, ep_k])
+        data_b = updates.data[None]
+    elif n_batch == 1:
+        data_b = updates.data
     else:
-        trailing = updates.data.shape[n_batch:]
-        data = updates.data.reshape((B,) + trailing)  # (B, nrows[, ep_k])
+        data_b = updates.data.reshape((B,) + updates.data.shape[n_batch:])
 
-    # Data: fancy-gather using stacked orders, then transpose+reshape
-    # to flatten the (B, dup) shuffle into the band axis.
-    if n_batch == 0:
-        gathered = data[orders[0]]  # (K, dup[, ep_k])
-        new_data = gathered if ep_k == 1 else gathered.reshape(K, k_out)
-    else:
-        order_stack = np.stack(orders, axis=0)  # (B, K, dup)
-        batch_idx = jnp.arange(B)[:, None, None]
-        gathered = data[batch_idx, order_stack]  # (B, K, dup[, ep_k])
-        perm = (1, 0, 2) if ep_k == 1 else (1, 0, 2, 3)
-        new_data = gathered.transpose(*perm).reshape(K, k_out)
+    # Data: one fancy-gather → transpose+flatten band dims.
+    batch_idx = jnp.arange(B)[:, None, None]
+    gathered = data_b[batch_idx, order_stack]  # (B, K, dup[, ep_k])
+    perm = (1, 0, 2) if ep_k == 1 else (1, 0, 2, 3)
+    new_data = gathered.transpose(*perm).reshape(K, k_out)
     if k_out == 1:
         new_data = new_data.reshape(K)
 
-    # Pre-flatten any batched in_cols. Shared 1D cols (n_batch independent)
-    # stay 1D.
-    flat_cols: list[np.ndarray] = []
-    for col in updates.in_cols:
-        col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
-        if n_batch > 0 and col_np.ndim > 1:
-            trailing = col_np.shape[n_batch:]
-            col_np = col_np.reshape((B,) + trailing)
-        flat_cols.append(col_np)
-
-    # in_cols: B * dup * ep_k bands. Iteration order (b, d, source-band)
-    # matches the data band-flattening above.
+    # in_cols: iterate (b, d, k_idx) matching the data flatten order.
+    # Shared 1D cols (no batch axis) index directly by src; batched
+    # cols index per-batch.
     new_in_cols: list[ColArr] = []
     for b in range(B):
-        src_per_d = orders[b]  # (K, dup)
         for d in range(dup):
-            src = src_per_d[:, d]  # (K,)
-            for col_np in flat_cols:
-                gathered_col = (col_np[src] if col_np.ndim == 1
-                                else col_np[b, src])
-                new_in_cols.append(gathered_col.astype(np.intp))
+            src = order_stack[b, :, d]
+            for col in updates.in_cols:
+                col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
+                if col_np.ndim == 1:
+                    new_in_cols.append(col_np[src].astype(np.intp))
+                else:
+                    if n_batch > 1:
+                        col_np = col_np.reshape((B,) + col_np.shape[n_batch:])
+                    new_in_cols.append(col_np[b, src].astype(np.intp))
 
     return BEllpack(
         start_row=start, end_row=start + K,
@@ -288,28 +285,27 @@ def _be_scatter_remap_to_bcoo(ep, out_idx_flat, out_size):
                        shape=(out_size, ep.in_size))
 
 
+# Dnums forms the BE scatter_add handler recognises. Each entry maps
+# (uw, iw, sd) → (`kept_single`, `vmapped`). For unhandled forms we
+# raise with the aspirational targets listed.
+_BE_SCATTER_FORMS = {
+    # scatter_scalar:        scatter one scalar per index position.
+    ((),     (0,),    (0,)):    (False, False),  # unbatched
+    ((0,),   (1,),    (1,)):    (False, True),   # vmap-shifted
+    # kept-window single-shot: one start index + a kept window of size
+    # K. `start + arange(K)` is the synthesised output range.
+    ((0,),   (),      (0,)):    (True,  False),  # unbatched
+    ((0, 1), (),      (1,)):    (True,  True),   # vmap-shifted
+}
+
+
 @scatter_add_op.register(BEllpack)  # pyrefly: ignore [bad-argument-type]
 def _(updates, *, n, operand, scatter_indices, **params):
     dnums = params["dimension_numbers"]
-    uw, iw, sd = (dnums.update_window_dims,
-                  dnums.inserted_window_dims,
-                  dnums.scatter_dims_to_operand_dims)
-
-    # Form detection — handler accepts:
-    # - scatter_scalar (unbatched / vmap-shifted): scatter one value per
-    #   scatter_indices entry. Operand is 1D or its V-batched (n, out_size).
-    # - kept-window single-shot (unbatched / vmap-shifted): a single
-    #   start index plus a kept window of size K. Mathematically a
-    #   contiguous-range scatter_scalar — synthesise out_idx via
-    #   `start + arange(K)`. Lowered from `arr.at[i:j].add(...)`.
-    scatter_scalar_unbatched = (uw == () and iw == (0,) and sd == (0,))
-    scatter_scalar_vmapped = (uw == (0,) and iw == (1,) and sd == (1,))
-    kept_single_shot_unbatched = (uw == (0,) and iw == () and sd == (0,))
-    kept_single_shot_vmapped = (uw == (0, 1) and iw == () and sd == (1,))
-
-    handled = (scatter_scalar_unbatched or scatter_scalar_vmapped
-               or kept_single_shot_unbatched or kept_single_shot_vmapped)
-    if not handled:
+    form = (dnums.update_window_dims,
+            dnums.inserted_window_dims,
+            dnums.scatter_dims_to_operand_dims)
+    if form not in _BE_SCATTER_FORMS:
         raise NotImplementedError(
             f"BE scatter-add: unhandled dnums {dnums}. "
             f"Aspirational targets: 2D point-scatter "
@@ -320,69 +316,55 @@ def _(updates, *, n, operand, scatter_indices, **params):
             f"(uw=(0,1), iw=(2,), sd=(2,) — would need batched-BCOO output). "
             f"See ellpack_indexing.py:scatter_add_op."
         )
+    kept_single, vmapped = _BE_SCATTER_FORMS[form]
 
-    # Operand carries V at axis 0 only in the vmap-shifted forms;
-    # out_size is the trailing axis there. In the unbatched forms
-    # operand is 1D, so the leading axis is out_size.
-    vmapped = scatter_scalar_vmapped or kept_single_shot_vmapped
+    # `out_size` is operand's primal axis. In vmap-shifted forms V sits
+    # at axis 0 and out_size is the trailing axis; otherwise operand is
+    # 1D and out_size is the (only) axis.
     out_size = operand.shape[1] if vmapped else operand.shape[0]
 
     # Normalise concrete jax.Array → np.ndarray so the structural path
-    # sees a static input. Tracers (DynamicJaxprTracer under jit
-    # without ECF) stay as jax.Array and fall through to BCOO.
+    # sees a static input. Tracers fall through unchanged (BCOO).
     if isinstance(scatter_indices, jax.Array) and not isinstance(
             scatter_indices, jax.core.Tracer):
         scatter_indices = np.asarray(scatter_indices)
-
-    # Flatten any leading n_batch>1 axes of scatter_indices to a single
-    # batch axis. Result has shape (*batch, K) for n_batch>=1 or (K,)
-    # for n_batch=0.
+    # Flatten n_batch>1 leading axes on scatter_indices to a single B.
     if updates.n_batch > 1:
         B = int(np.prod(updates.batch_shape))
         scatter_indices = scatter_indices.reshape(
             (B,) + scatter_indices.shape[updates.n_batch:])
 
-    # Synthesise the output-position array. Operates on the full
-    # `scatter_indices` (leading batch dims preserved):
-    #   scatter_scalar:        result = idx[..., 0]                  → (*batch, K)
-    #   kept-window single-shot: result = idx[..., 0, None] + arange(K) → (*batch, K)
+    # Per-slice output-position array (*batch, K):
+    #   scatter_scalar:           idx[..., 0]
+    #   kept-window single-shot:  idx[..., 0, None] + arange(K)
     # `arange` mirrors the input library so np.ndarray inputs stay
-    # np.ndarray (needed for the structural path's isinstance check).
-    def out_idx_for(idx, k):
-        if scatter_scalar_unbatched or scatter_scalar_vmapped:
-            return idx[..., 0]
-        arange = (np if isinstance(idx, np.ndarray) else jnp).arange(
-            k, dtype=idx.dtype)
-        return idx[..., 0, None] + arange
-
-    batched_out_idx = out_idx_for(scatter_indices, updates.out_size)
+    # np.ndarray (the structural path's isinstance gate).
+    if kept_single:
+        K = updates.out_size
+        arange_lib = np if isinstance(scatter_indices, np.ndarray) else jnp
+        batched_out_idx = (scatter_indices[..., 0, None]
+                           + arange_lib.arange(K, dtype=scatter_indices.dtype))
+    else:
+        batched_out_idx = scatter_indices[..., 0]
 
     # ---- Structural BE path ------------------------------------------
-    # When scatter_indices are statically inspectable and every slice
-    # maps to the SAME contiguous output range `[start, start+K)` with
-    # the SAME per-position multiplicity `dup`, the scatter is a
-    # row-reshuffle (with band-widening for dup>1). Emit a single BE
-    # with `k = B * updates.k * dup` and skip BCOO entirely.
-    # `unique_hint` short-circuits the equal-mult check: `True` when
-    # the eqn was emitted with `unique_indices=True` (e.g. user
-    # `arr.at[perm].add(x, unique_indices=True)`), or when we
-    # synthesised the indices ourselves via `start + arange(K)`
-    # (kept-window single-shot).
-    unique_hint = (
-        params.get("unique_indices", False)
-        or kept_single_shot_unbatched
-        or kept_single_shot_vmapped
-    )
-    structural = _try_structural_be(
-        updates, batched_out_idx, out_size, unique_hint=unique_hint)
-    if structural is not None:
-        return structural
+    # Static, contiguous, equal-mult per slice → emit a single merged
+    # BE. `unique_hint=True` short-circuits the equal-mult check when
+    # indices are known unique (eqn-level flag, or synthesised by us).
+    if isinstance(batched_out_idx, np.ndarray):
+        idx_2d = (batched_out_idx if batched_out_idx.ndim == 2
+                  else batched_out_idx[None, :])
+        unique_hint = kept_single or params.get("unique_indices", False)
+        detection = _detect_be_structure(idx_2d, unique_hint=unique_hint)
+        if detection is not None:
+            start, _K, _dup, order_stack = detection
+            return _be_build_from_order_stack(
+                updates, order_stack, start, out_size)
 
     # ---- BCOO fallback -----------------------------------------------
-    # Non-contiguous, unequal multiplicity, mismatched per-slice ranges,
-    # or traced indices: unbatch and emit BCOO per slice + concat.
-    # Output carries potential duplicate indices; densification
-    # accumulates them.
+    # Non-contiguous / unequal-mult / disagreeing slices / traced
+    # indices: emit BCOO per slice + concat. Output carries potential
+    # duplicate indices; densification accumulates them.
     if updates.n_batch == 0:
         return _be_scatter_remap_to_bcoo(updates, batched_out_idx, out_size)
     slices = _bellpack_unbatch(updates)
@@ -391,34 +373,3 @@ def _(updates, *, n, operand, scatter_indices, **params):
         for b, ep in enumerate(slices)
     ]
     return _bcoo_concat(bcoo_pieces, shape=bcoo_pieces[0].shape)
-
-
-def _try_structural_be(updates, batched_out_idx, out_size, *, unique_hint=False):
-    """Return a single merged BE if the scatter pattern is contiguous
-    with equal multiplicity across all slices. Else None (caller falls
-    back to BCOO).
-
-    `batched_out_idx` is the pre-computed per-row output-position array
-    of shape `(*batch, K)` (1D `(K,)` for n_batch=0). Must be a static
-    `np.ndarray` for the structural path to apply — anything else
-    (tracer, jax.Array) falls back.
-
-    Operates on `updates` directly — no unbatching. Supports any
-    n_batch via `_be_merge_static`'s internal axis-flattening."""
-    if not isinstance(batched_out_idx, np.ndarray):
-        return None
-    idx_np = batched_out_idx
-    if idx_np.ndim == 1:
-        # n_batch=0 case: wrap to (1, K) for uniform per-row iteration.
-        idx_np = idx_np[None, :]
-    infos: list[tuple[int, int, int, np.ndarray]] = []
-    for b in range(idx_np.shape[0]):
-        info = _detect_contiguous_equal_mult(idx_np[b], unique_hint=unique_hint)
-        if info is None:
-            return None
-        infos.append(info)
-    if len({i[:3] for i in infos}) != 1:
-        return None
-    start, K, dup, _ = infos[0]
-    orders = tuple(info[3] for info in infos)
-    return _be_merge_static(updates, orders, start, K, dup, out_size)
