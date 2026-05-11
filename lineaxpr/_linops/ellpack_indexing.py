@@ -162,14 +162,28 @@ def _(op, *, n, start_indices, **params):
     return dense[row_idx]
 
 
-def _detect_contiguous_equal_mult(idx_np):
+def _detect_contiguous_equal_mult(idx_np, *, unique_hint=False):
     """If `idx_np` (1D) maps to a contiguous output range
     `[start, start + K)` with the same multiplicity `dup` at every
     unique position, return `(start, K, dup, order)` where `order` is
     shape `(K, dup)` and `order[r, d]` is the source row that
-    contributes the d-th hit to output row `start + r`. Else None."""
+    contributes the d-th hit to output row `start + r`. Else None.
+
+    `unique_hint=True` skips the equal-mult check (dup=1 by hypothesis)
+    and uses min/max + argsort instead of np.unique + np.bincount —
+    valid when the caller knows indices are unique (e.g. scatter_add
+    with `unique_indices=True`, or our synthesised kept-window
+    single-shot indices `start + arange(K)`)."""
     if idx_np.size == 0:
         return None
+    if unique_hint:
+        K = int(idx_np.shape[0])
+        idx_min = int(idx_np.min())
+        # Unique + (max - min + 1 == K) ⇒ values are exactly [min, min+K).
+        if int(idx_np.max()) - idx_min + 1 != K:
+            return None
+        order = np.argsort(idx_np, kind="stable").reshape(K, 1)
+        return idx_min, K, 1, order
     unique_out, inverse = np.unique(idx_np, return_inverse=True)
     K = int(unique_out.shape[0])
     if int(unique_out[-1] - unique_out[0]) + 1 != K:
@@ -313,15 +327,12 @@ def _(updates, *, n, operand, scatter_indices, **params):
     vmapped = scatter_scalar_vmapped or kept_single_shot_vmapped
     out_size = operand.shape[1] if vmapped else operand.shape[0]
 
-    # Synthesise the output-position array. Operates on the full
-    # `scatter_indices` (with any leading batch dims preserved):
-    #   scatter_scalar:        result = idx[..., 0]                 → (*batch, K)
-    #   kept-window single-shot: result = idx[..., 0, None] + arange(K) → (*batch, K)
-    # Per-slice 1D indexing is then a single axis-0 lookup.
-    def out_idx_for(idx, k):
-        if scatter_scalar_unbatched or scatter_scalar_vmapped:
-            return idx[..., 0]
-        return idx[..., 0, None] + jnp.arange(k, dtype=idx.dtype)
+    # Normalise concrete jax.Array → np.ndarray so the structural path
+    # sees a static input. Tracers (DynamicJaxprTracer under jit
+    # without ECF) stay as jax.Array and fall through to BCOO.
+    if isinstance(scatter_indices, jax.Array) and not isinstance(
+            scatter_indices, jax.core.Tracer):
+        scatter_indices = np.asarray(scatter_indices)
 
     # Flatten any leading n_batch>1 axes of scatter_indices to a single
     # batch axis. Result has shape (*batch, K) for n_batch>=1 or (K,)
@@ -330,6 +341,20 @@ def _(updates, *, n, operand, scatter_indices, **params):
         B = int(np.prod(updates.batch_shape))
         scatter_indices = scatter_indices.reshape(
             (B,) + scatter_indices.shape[updates.n_batch:])
+
+    # Synthesise the output-position array. Operates on the full
+    # `scatter_indices` (leading batch dims preserved):
+    #   scatter_scalar:        result = idx[..., 0]                  → (*batch, K)
+    #   kept-window single-shot: result = idx[..., 0, None] + arange(K) → (*batch, K)
+    # `arange` mirrors the input library so np.ndarray inputs stay
+    # np.ndarray (needed for the structural path's isinstance check).
+    def out_idx_for(idx, k):
+        if scatter_scalar_unbatched or scatter_scalar_vmapped:
+            return idx[..., 0]
+        arange = (np if isinstance(idx, np.ndarray) else jnp).arange(
+            k, dtype=idx.dtype)
+        return idx[..., 0, None] + arange
+
     batched_out_idx = out_idx_for(scatter_indices, updates.out_size)
 
     # ---- Structural BE path ------------------------------------------
@@ -338,7 +363,18 @@ def _(updates, *, n, operand, scatter_indices, **params):
     # the SAME per-position multiplicity `dup`, the scatter is a
     # row-reshuffle (with band-widening for dup>1). Emit a single BE
     # with `k = B * updates.k * dup` and skip BCOO entirely.
-    structural = _try_structural_be(updates, batched_out_idx, out_size)
+    # `unique_hint` short-circuits the equal-mult check: `True` when
+    # the eqn was emitted with `unique_indices=True` (e.g. user
+    # `arr.at[perm].add(x, unique_indices=True)`), or when we
+    # synthesised the indices ourselves via `start + arange(K)`
+    # (kept-window single-shot).
+    unique_hint = (
+        params.get("unique_indices", False)
+        or kept_single_shot_unbatched
+        or kept_single_shot_vmapped
+    )
+    structural = _try_structural_be(
+        updates, batched_out_idx, out_size, unique_hint=unique_hint)
     if structural is not None:
         return structural
 
@@ -357,25 +393,27 @@ def _(updates, *, n, operand, scatter_indices, **params):
     return _bcoo_concat(bcoo_pieces, shape=bcoo_pieces[0].shape)
 
 
-def _try_structural_be(updates, batched_out_idx, out_size):
+def _try_structural_be(updates, batched_out_idx, out_size, *, unique_hint=False):
     """Return a single merged BE if the scatter pattern is contiguous
     with equal multiplicity across all slices. Else None (caller falls
     back to BCOO).
 
     `batched_out_idx` is the pre-computed per-row output-position array
-    of shape `(*batch, K)` (1D `(K,)` for n_batch=0). Operates on
-    `updates` directly — no unbatching. Supports any n_batch via
-    `_be_merge_static`'s internal axis-flattening."""
-    try:
-        idx_np = np.asarray(batched_out_idx)
-    except (jax.errors.TracerArrayConversionError, TypeError):
+    of shape `(*batch, K)` (1D `(K,)` for n_batch=0). Must be a static
+    `np.ndarray` for the structural path to apply — anything else
+    (tracer, jax.Array) falls back.
+
+    Operates on `updates` directly — no unbatching. Supports any
+    n_batch via `_be_merge_static`'s internal axis-flattening."""
+    if not isinstance(batched_out_idx, np.ndarray):
         return None
+    idx_np = batched_out_idx
     if idx_np.ndim == 1:
         # n_batch=0 case: wrap to (1, K) for uniform per-row iteration.
         idx_np = idx_np[None, :]
     infos: list[tuple[int, int, int, np.ndarray]] = []
     for b in range(idx_np.shape[0]):
-        info = _detect_contiguous_equal_mult(idx_np[b])
+        info = _detect_contiguous_equal_mult(idx_np[b], unique_hint=unique_hint)
         if info is None:
             return None
         infos.append(info)
