@@ -300,29 +300,58 @@ def _(op: sparse.BCOO, *, n, **params):
     return lax.broadcast_in_dim_p.bind(op.todense(), **params)
 
 
+def scatter_remap_bcoo(bc: sparse.BCOO, batched_out_idx, out_size) -> sparse.BCOO:
+    """Remap a BCOO's scatter-axis indices through `batched_out_idx`
+    and return a BCOO of shape `(in_size, out_size)`.
+
+    Input BCOO uses the V-at-axis-0 convention shared with
+    `BE.to_bcoo()` at T=True:
+      - 2D indices `(in, struct)`           when n_batch=0
+      - 3D indices `(in, batch, struct)`    when n_batch=1
+    Output indices are `(in, new_struct)` where `new_struct` is the
+    `batched_out_idx`-remapped scatter position.
+
+    `batched_out_idx` may be np.ndarray (static) or jax.Array; we
+    promote to jax for indexing because `bc.indices` is jax-traced
+    under jit."""
+    out_idx = jnp.asarray(batched_out_idx)
+    in_idx = bc.indices[..., 0]
+    struct_idx = bc.indices[..., -1]
+    if bc.indices.shape[-1] == 2:
+        new_struct = out_idx[struct_idx]
+    else:
+        b_idx = bc.indices[..., 1]
+        new_struct = out_idx[b_idx, struct_idx]
+    new_indices = jnp.stack([in_idx, new_struct], axis=-1)
+    return sparse.BCOO((bc.data, new_indices), shape=(bc.shape[0], out_size))
+
+
 @scatter_add_op.register(sparse.BCOO)
 def _(updates: sparse.BCOO, *, n, operand, scatter_indices, **params):
-    # Updates BCOO has shape `(K, V)` (sparse axis 0 is the K scatter
-    # rows; V at axis -1). Accept both unbatched scatter_scalar dnums
-    # (1D operand, leading axis is out_size) and the vmap-shifted variant
-    # (2D operand `(n, out_size)`, V at axis 0). Both express the same
-    # per-V-row scatter; we map updates' K-axis indices through
-    # `scatter_indices` to land at out_size.
+    """Scatter-add for BCOO updates. Expects V-at-axis-0 layout for
+    `updates`, matching the convention shared with BE.to_bcoo() at
+    T=True. Output BCOO also has V at axis 0, shape `(in_size, out_size)`.
+    Mirrors the form table accepted by the BEllpack handler."""
     dnums = params["dimension_numbers"]
-    unbatched = (
-        dnums.update_window_dims == ()
-        and dnums.inserted_window_dims == (0,)
-        and dnums.scatter_dims_to_operand_dims == (0,)
-    )
-    vmapped = (
-        dnums.update_window_dims == (0,)
-        and dnums.inserted_window_dims == (1,)
-        and dnums.scatter_dims_to_operand_dims == (1,)
-    )
-    if not (unbatched or vmapped):
-        raise NotImplementedError(f"BCOO scatter-add with unhandled dnums: {dnums}")
-    out_size = operand.shape[1] if vmapped else operand.shape[0]
-    out_idx_flat = scatter_indices[..., 0].reshape(-1)
-    new_rows = out_idx_flat[updates.indices[:, 0]]
-    new_indices = jnp.stack([new_rows, updates.indices[:, 1]], axis=1)
-    return sparse.BCOO((updates.data, new_indices), shape=(out_size, n))
+    form = (dnums.update_window_dims,
+            dnums.inserted_window_dims,
+            dnums.scatter_dims_to_operand_dims)
+    if form not in {((0,), (1,), (1,)), ((0, 1), (), (1,))}:
+        raise NotImplementedError(
+            f"scatter_add of a BCOO with dimension numbers {dnums} is not "
+            f"supported. If you require this, please raise a github issue at "
+            f"https://github.com/jpbrodrick89/lineaxpr/issues detailing your "
+            f"use case."
+        )
+    kept_single = form == ((0, 1), (), (1,))
+    out_size = operand.shape[1]
+    # Synthesise per-slice output positions: scatter_scalar gathers
+    # from scatter_indices; kept-window single-shot is `start + arange(K)`.
+    if kept_single:
+        K = updates.shape[-1]  # struct axis
+        arange_lib = np if isinstance(scatter_indices, np.ndarray) else jnp
+        batched_out_idx = (scatter_indices[..., 0, None]
+                           + arange_lib.arange(K, dtype=scatter_indices.dtype))
+    else:
+        batched_out_idx = scatter_indices[..., 0]
+    return scatter_remap_bcoo(updates, batched_out_idx, out_size)

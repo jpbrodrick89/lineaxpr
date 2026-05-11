@@ -10,9 +10,8 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 import numpy as np
-from jax.experimental import sparse
-
 from .base import gather_op, scatter_add_op
+from .bcoo_extend import scatter_remap_bcoo
 from .ellpack import BEllpack, ColArr
 
 
@@ -332,34 +331,6 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     )
 
 
-def _be_scatter_remap_to_bcoo(updates, batched_out_idx, out_size):
-    """Remap a BE's scatter to BCOO. Handles n_batch=0 and n_batch=1
-    uniformly by operating on the batched `to_bcoo()` indices directly.
-
-    `updates` must be T=True (asserted upstream). The BCOO layout from
-    `BEllpack.to_bcoo()` is then `(in/V, [batch,] struct/out)` with
-    struct at the trailing axis of `bc.indices`. We remap struct to
-    output positions and (for n_batch=1) collapse the batch axis into
-    nse — duplicate indices are accumulated by downstream
-    densification. Output BCOO shape: `(in_size, out_size)`.
-
-    `batched_out_idx` shape: (K,) for n_batch=0, (B, K) for n_batch=1.
-    May be np.ndarray (static) or jax.Array; we promote to jax for
-    indexing because `bc.indices` is jax-traced under jit."""
-    bc = updates.to_bcoo()
-    out_idx = jnp.asarray(batched_out_idx)  # np → jax for jax-traced index
-    in_idx = bc.indices[..., 0]
-    struct_idx = bc.indices[..., -1]
-    if updates.n_batch == 0:
-        new_out = out_idx[struct_idx]
-    else:
-        b_idx = bc.indices[..., 1]
-        new_out = out_idx[b_idx, struct_idx]
-    new_indices = jnp.stack([in_idx, new_out], axis=-1)
-    return sparse.BCOO(
-        (bc.data, new_indices), shape=(updates.in_size, out_size))
-
-
 # Vmap-shifted dnums forms the BE scatter_add handler recognises.
 # (uw, iw, sd) → `kept_single`. Both forms place V at axis 0 of the
 # dense view of `updates` (T=True). Unbatched forms (no V in dnums)
@@ -457,8 +428,7 @@ def _(updates, *, n, operand, scatter_indices, **params):
             return _be_build_from_order_stack(
                 updates, order_stack, start, out_size)
 
-    # BCOO fallback: one batched-direct remap. Indices from
-    # `BEllpack.to_bcoo()` already enumerate all entries across batches,
-    # so we don't need to unbatch + concat. Output carries possible
-    # duplicate indices; densification accumulates them.
-    return _be_scatter_remap_to_bcoo(updates, batched_out_idx, out_size)
+    # BCOO fallback: convert BE → BCOO and remap via the shared helper.
+    # `BE.to_bcoo()` preserves V at axis 0 for T=True, matching
+    # `scatter_remap_bcoo`'s input convention.
+    return scatter_remap_bcoo(updates.to_bcoo(), batched_out_idx, out_size)
