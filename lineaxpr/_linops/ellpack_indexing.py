@@ -313,39 +313,32 @@ def _(updates, *, n, operand, scatter_indices, **params):
     vmapped = scatter_scalar_vmapped or kept_single_shot_vmapped
     out_size = operand.shape[1] if vmapped else operand.shape[0]
 
-    # Synthesise per-slice output-position vector. For scatter_scalar
-    # this is just the scatter_indices column flattened. For kept-window
-    # single-shot it's `start + arange(K)` (a synthetic contiguous range
-    # derived from the single start index).
-    def out_idx_for(idx_slice, k):
+    # Synthesise the output-position array. Operates on the full
+    # `scatter_indices` (with any leading batch dims preserved):
+    #   scatter_scalar:        result = idx[..., 0]                 → (*batch, K)
+    #   kept-window single-shot: result = idx[..., 0, None] + arange(K) → (*batch, K)
+    # Per-slice 1D indexing is then a single axis-0 lookup.
+    def out_idx_for(idx, k):
         if scatter_scalar_unbatched or scatter_scalar_vmapped:
-            return idx_slice[..., 0].reshape(-1)
-        start = idx_slice.reshape(-1)[0]
-        return start + jnp.arange(k, dtype=idx_slice.dtype)
+            return idx[..., 0]
+        return idx[..., 0, None] + jnp.arange(k, dtype=idx.dtype)
 
-    # Per-slice scatter_indices tuple. For n_batch=0 there's one slice;
-    # for n_batch>=1 the leading n_batch axes index into the slices and
-    # are flattened to a single batch axis.
-    if updates.n_batch == 0:
-        per_slice_idx: tuple = (scatter_indices,)
-    else:
+    # Flatten any leading n_batch>1 axes of scatter_indices to a single
+    # batch axis. Result has shape (*batch, K) for n_batch>=1 or (K,)
+    # for n_batch=0.
+    if updates.n_batch > 1:
         B = int(np.prod(updates.batch_shape))
-        if updates.n_batch > 1:
-            flat = scatter_indices.reshape(
-                (B,) + scatter_indices.shape[updates.n_batch:])
-        else:
-            flat = scatter_indices
-        per_slice_idx = tuple(flat[b] for b in range(B))
+        scatter_indices = scatter_indices.reshape(
+            (B,) + scatter_indices.shape[updates.n_batch:])
+    batched_out_idx = out_idx_for(scatter_indices, updates.out_size)
 
     # ---- Structural BE path ------------------------------------------
     # When scatter_indices are statically inspectable and every slice
     # maps to the SAME contiguous output range `[start, start+K)` with
     # the SAME per-position multiplicity `dup`, the scatter is a
     # row-reshuffle (with band-widening for dup>1). Emit a single BE
-    # with `k = B * updates.k * dup` and skip BCOO entirely. Works on
-    # `updates` directly — no unbatching.
-    structural = _try_structural_be(
-        updates, per_slice_idx, out_idx_for, out_size)
+    # with `k = B * updates.k * dup` and skip BCOO entirely.
+    structural = _try_structural_be(updates, batched_out_idx, out_size)
     if structural is not None:
         return structural
 
@@ -355,37 +348,34 @@ def _(updates, *, n, operand, scatter_indices, **params):
     # Output carries potential duplicate indices; densification
     # accumulates them.
     if updates.n_batch == 0:
-        return _be_scatter_remap_to_bcoo(
-            updates,
-            out_idx_for(scatter_indices, updates.out_size),
-            out_size,
-        )
+        return _be_scatter_remap_to_bcoo(updates, batched_out_idx, out_size)
     slices = _bellpack_unbatch(updates)
     bcoo_pieces = [
-        _be_scatter_remap_to_bcoo(ep, out_idx_for(idx, ep.out_size), out_size)
-        for ep, idx in zip(slices, per_slice_idx)
+        _be_scatter_remap_to_bcoo(ep, batched_out_idx[b], out_size)
+        for b, ep in enumerate(slices)
     ]
     return _bcoo_concat(bcoo_pieces, shape=bcoo_pieces[0].shape)
 
 
-def _try_structural_be(updates, per_slice_idx, out_idx_for, out_size):
-    """Return a single merged BE if the per-slice scatter pattern is
-    contiguous with equal multiplicity and all slices agree on
-    `(start, K, dup)`. Else None (caller falls back to BCOO).
+def _try_structural_be(updates, batched_out_idx, out_size):
+    """Return a single merged BE if the scatter pattern is contiguous
+    with equal multiplicity across all slices. Else None (caller falls
+    back to BCOO).
 
-    Operates on `updates` directly — no unbatching. Supports any
-    n_batch via `_be_merge_static`'s internal axis-flattening."""
-    src_out_size = updates.out_size
+    `batched_out_idx` is the pre-computed per-row output-position array
+    of shape `(*batch, K)` (1D `(K,)` for n_batch=0). Operates on
+    `updates` directly — no unbatching. Supports any n_batch via
+    `_be_merge_static`'s internal axis-flattening."""
     try:
-        per_slice_idx_np = tuple(
-            np.asarray(out_idx_for(idx, src_out_size))
-            for idx in per_slice_idx
-        )
+        idx_np = np.asarray(batched_out_idx)
     except (jax.errors.TracerArrayConversionError, TypeError):
         return None
+    if idx_np.ndim == 1:
+        # n_batch=0 case: wrap to (1, K) for uniform per-row iteration.
+        idx_np = idx_np[None, :]
     infos: list[tuple[int, int, int, np.ndarray]] = []
-    for idx_np in per_slice_idx_np:
-        info = _detect_contiguous_equal_mult(idx_np)
+    for b in range(idx_np.shape[0]):
+        info = _detect_contiguous_equal_mult(idx_np[b])
         if info is None:
             return None
         infos.append(info)
