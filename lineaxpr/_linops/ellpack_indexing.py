@@ -182,47 +182,75 @@ def _detect_contiguous_equal_mult(idx_np):
     return int(unique_out[0]), K, dup, order
 
 
-def _be_remap_static(ep, start, K, dup, order, out_size):
-    """Build a BE from `ep` scattered onto `[start, start + K)` using
-    the static `order` (shape `(K, dup)`). Output has `k = ep.k * dup`
-    bands — in_cols and data stacked along the band axis by the
-    dup-grouping."""
-    new_in_cols: list[ColArr] = []
-    for d in range(dup):
-        src = order[:, d]
-        for col in ep.in_cols:
-            col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
-            new_in_cols.append(col_np[src].astype(np.intp))
-    k_out = dup * ep.k
-    new_vals = ep.data[order]
-    if ep.k > 1:
-        new_vals = new_vals.reshape(K, k_out)
+def _be_merge_static(updates, orders, start, K, dup, out_size):
+    """Build the single merged BE from `updates` using static per-slice
+    `orders` (each shape `(K, dup)`). Output:
+    `start_row=start, end_row=start+K, k = B * updates.k * dup` bands
+    where `B = len(orders) = prod(updates.batch_shape)` (1 for n_batch=0).
+
+    Works directly on `updates.data` / `updates.in_cols` — no per-slice
+    BE construction or `_bellpack_unbatch` call. Handles arbitrary
+    n_batch by flattening leading batch axes upfront.
+
+    Note: we *flatten* the (B, dup) gather into separate bands rather
+    than *reduce_sum* across them, because each band carries its own
+    `in_col` and they're generally different — collapsing via sum would
+    be mathematically wrong unless in_cols happened to match (which
+    generally they don't)."""
+    ep_k = updates.k
+    B = len(orders)
+    k_out = B * ep_k * dup
+    n_batch = updates.n_batch
+
+    # Flatten leading batch axes to a single axis of size B for both
+    # data and any batched in_cols. n_batch=0 passes through unchanged.
+    if n_batch == 0:
+        data = updates.data  # (nrows[, ep_k])
+    else:
+        trailing = updates.data.shape[n_batch:]
+        data = updates.data.reshape((B,) + trailing)  # (B, nrows[, ep_k])
+
+    # Data: fancy-gather using stacked orders, then transpose+reshape
+    # to flatten the (B, dup) shuffle into the band axis.
+    if n_batch == 0:
+        gathered = data[orders[0]]  # (K, dup[, ep_k])
+        new_data = gathered if ep_k == 1 else gathered.reshape(K, k_out)
+    else:
+        order_stack = np.stack(orders, axis=0)  # (B, K, dup)
+        batch_idx = jnp.arange(B)[:, None, None]
+        gathered = data[batch_idx, order_stack]  # (B, K, dup[, ep_k])
+        perm = (1, 0, 2) if ep_k == 1 else (1, 0, 2, 3)
+        new_data = gathered.transpose(*perm).reshape(K, k_out)
     if k_out == 1:
-        new_vals = new_vals.reshape(K)
+        new_data = new_data.reshape(K)
+
+    # Pre-flatten any batched in_cols. Shared 1D cols (n_batch independent)
+    # stay 1D.
+    flat_cols: list[np.ndarray] = []
+    for col in updates.in_cols:
+        col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
+        if n_batch > 0 and col_np.ndim > 1:
+            trailing = col_np.shape[n_batch:]
+            col_np = col_np.reshape((B,) + trailing)
+        flat_cols.append(col_np)
+
+    # in_cols: B * dup * ep_k bands. Iteration order (b, d, source-band)
+    # matches the data band-flattening above.
+    new_in_cols: list[ColArr] = []
+    for b in range(B):
+        src_per_d = orders[b]  # (K, dup)
+        for d in range(dup):
+            src = src_per_d[:, d]  # (K,)
+            for col_np in flat_cols:
+                gathered_col = (col_np[src] if col_np.ndim == 1
+                                else col_np[b, src])
+                new_in_cols.append(gathered_col.astype(np.intp))
+
     return BEllpack(
         start_row=start, end_row=start + K,
-        in_cols=tuple(new_in_cols), data=new_vals,
-        out_size=out_size, in_size=ep.in_size,
-        transposed=ep.transposed,
-    )
-
-
-def _be_stack_by_band(pieces):
-    """Merge BE pieces with identical
-    `(start_row, end_row, out_size, in_size, transposed)` by
-    concatenating their `in_cols` and `data` along the band axis.
-    `k_out = sum(p.k for p in pieces)`."""
-    if len(pieces) == 1:
-        return pieces[0]
-    first = pieces[0]
-    new_in_cols = tuple(c for p in pieces for c in p.in_cols)
-    new_data = jnp.concatenate(
-        [p.data if p.k > 1 else p.data[:, None] for p in pieces], axis=-1)
-    return BEllpack(
-        start_row=first.start_row, end_row=first.end_row,
-        in_cols=new_in_cols, data=new_data,
-        out_size=first.out_size, in_size=first.in_size,
-        transposed=first.transposed,
+        in_cols=tuple(new_in_cols), data=new_data,
+        out_size=out_size, in_size=updates.in_size,
+        transposed=updates.transposed,
     )
 
 
@@ -295,48 +323,59 @@ def _(updates, *, n, operand, scatter_indices, **params):
         start = idx_slice.reshape(-1)[0]
         return start + jnp.arange(k, dtype=idx_slice.dtype)
 
-    # Unbatched (n_batch=0) is the trivial 1-slice case. Batched
-    # (n_batch>=1) carries the per-slice axis on scatter_indices.
-    slices = ((updates,) if updates.n_batch == 0
-              else _bellpack_unbatch(updates))
-    per_slice_idx = ((scatter_indices,) if updates.n_batch == 0
-                     else tuple(scatter_indices[b] for b in range(len(slices))))
+    # Per-slice scatter_indices tuple. For n_batch=0 there's one slice;
+    # for n_batch>=1 the leading n_batch axes index into the slices and
+    # are flattened to a single batch axis.
+    if updates.n_batch == 0:
+        per_slice_idx: tuple = (scatter_indices,)
+    else:
+        B = int(np.prod(updates.batch_shape))
+        if updates.n_batch > 1:
+            flat = scatter_indices.reshape(
+                (B,) + scatter_indices.shape[updates.n_batch:])
+        else:
+            flat = scatter_indices
+        per_slice_idx = tuple(flat[b] for b in range(B))
 
     # ---- Structural BE path ------------------------------------------
     # When scatter_indices are statically inspectable and every slice
     # maps to the SAME contiguous output range `[start, start+K)` with
     # the SAME per-position multiplicity `dup`, the scatter is a
     # row-reshuffle (with band-widening for dup>1). Emit a single BE
-    # with `k = sum_b(ep.k * dup)` and skip BCOO entirely.
+    # with `k = B * updates.k * dup` and skip BCOO entirely. Works on
+    # `updates` directly — no unbatching.
     structural = _try_structural_be(
-        slices, per_slice_idx, out_idx_for, out_size)
+        updates, per_slice_idx, out_idx_for, out_size)
     if structural is not None:
         return structural
 
     # ---- BCOO fallback -----------------------------------------------
     # Non-contiguous, unequal multiplicity, mismatched per-slice ranges,
-    # or traced indices: emit BCOO per slice and concat. Output carries
-    # potential duplicate indices; densification accumulates them.
+    # or traced indices: unbatch and emit BCOO per slice + concat.
+    # Output carries potential duplicate indices; densification
+    # accumulates them.
+    if updates.n_batch == 0:
+        return _be_scatter_remap_to_bcoo(
+            updates,
+            out_idx_for(scatter_indices, updates.out_size),
+            out_size,
+        )
+    slices = _bellpack_unbatch(updates)
     bcoo_pieces = [
         _be_scatter_remap_to_bcoo(ep, out_idx_for(idx, ep.out_size), out_size)
         for ep, idx in zip(slices, per_slice_idx)
     ]
-    if len(bcoo_pieces) == 1:
-        return bcoo_pieces[0]
     return _bcoo_concat(bcoo_pieces, shape=bcoo_pieces[0].shape)
 
 
-def _try_structural_be(slices, per_slice_idx, out_idx_for, out_size):
+def _try_structural_be(updates, per_slice_idx, out_idx_for, out_size):
     """Return a single merged BE if the per-slice scatter pattern is
     contiguous with equal multiplicity and all slices agree on
     `(start, K, dup)`. Else None (caller falls back to BCOO).
 
-    All slices share `ep.out_size`, `ep.in_size`, `ep.transposed`
-    (invariant of `_bellpack_unbatch`); only `data` and per-batch
-    `in_cols` vary."""
-    src_out_size = slices[0].out_size
-    # Convert each slice's out_idx to a static np array. Any tracer
-    # → bail out.
+    Operates on `updates` directly — no unbatching. Supports any
+    n_batch via `_be_merge_static`'s internal axis-flattening."""
+    src_out_size = updates.out_size
     try:
         per_slice_idx_np = tuple(
             np.asarray(out_idx_for(idx, src_out_size))
@@ -344,19 +383,14 @@ def _try_structural_be(slices, per_slice_idx, out_idx_for, out_size):
         )
     except (jax.errors.TracerArrayConversionError, TypeError):
         return None
-    # Detect contiguous + equal-mult per slice. Any failure → bail.
     infos: list[tuple[int, int, int, np.ndarray]] = []
     for idx_np in per_slice_idx_np:
         info = _detect_contiguous_equal_mult(idx_np)
         if info is None:
             return None
         infos.append(info)
-    # All slices must agree on (start, K, dup).
     if len({i[:3] for i in infos}) != 1:
         return None
     start, K, dup, _ = infos[0]
-    pieces = [
-        _be_remap_static(ep, start, K, dup, info[3], out_size)
-        for ep, info in zip(slices, infos)
-    ]
-    return _be_stack_by_band(pieces)
+    orders = tuple(info[3] for info in infos)
+    return _be_merge_static(updates, orders, start, K, dup, out_size)
