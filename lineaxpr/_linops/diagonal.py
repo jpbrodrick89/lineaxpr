@@ -664,10 +664,10 @@ def _(updates, *, n, operand, scatter_indices, **params):
         values = jnp.broadcast_to(jnp.asarray(updates.data), (n,))
         return _diag_scatter_simple_1d_bcoo(values, n, out_size, scatter_indices)
     raise NotImplementedError(
-        f"ConstantDiagonal scatter_add with non-simple-1d dnums {dnums} "
-        f"not implemented — no observed problem hits this. Structural "
-        f"emit would depend on the specific dnums pattern. "
-        f"See diagonal.py:scatter_add_op."
+        f"scatter_add of a ConstantDiagonal with dimension numbers {dnums} "
+        f"is not supported. If you require this, please raise a github issue "
+        f"at https://github.com/jpbrodrick89/lineaxpr/issues detailing your "
+        f"use case."
     )
 
 
@@ -682,8 +682,8 @@ def _(updates, *, n, operand, scatter_indices, **params):
         return _diag_scatter_simple_1d_bcoo(
             updates.data, n, out_size, scatter_indices)
     raise NotImplementedError(
-        f"Diagonal scatter_add with non-simple-1d dnums {dnums} "
-        f"not implemented — no observed problem hits this. Structural "
-        f"emit would depend on the specific dnums pattern. "
-        f"See diagonal.py:scatter_add_op."
+        f"scatter_add of a Diagonal with dimension numbers {dnums} is not "
+        f"supported. If you require this, please raise a github issue at "
+        f"https://github.com/jpbrodrick89/lineaxpr/issues detailing your use "
+        f"case."
     )
