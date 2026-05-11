@@ -275,97 +275,67 @@ def _be_scatter_remap_to_bcoo(ep, out_idx_flat, out_size):
                        shape=(out_size, ep.in_size))
 
 
-# Dnums forms the BE scatter_add handler recognises. Each entry maps
-# (uw, iw, sd) → `kept_single`. All reachable forms are vmap-shifted —
-# `lineaxpr.materialize` always wraps with `jax.vmap`, so the scatter
-# eqn's dnums always carry a V axis. The unbatched variants
-# (`uw=()` / `uw=(0,)` with `sd=(0,)`) are never observed across the
-# entire test+slow-sweep suite; reject them if encountered (a direct
-# non-vmapped `sparsify(linear_fn)` call would be the only way to
-# produce them).
-#
-# T-flag invariant: vmap-shifted dnums place V at axis 0 of the dense
-# view of `updates`, which corresponds to `updates.transposed=True` in
-# BE (V-at-axis-0 convention). Asserted in the handler.
+# Vmap-shifted dnums forms the BE scatter_add handler recognises.
+# (uw, iw, sd) → `kept_single`. Both forms place V at axis 0 of the
+# dense view of `updates` (T=True). Unbatched forms (no V in dnums)
+# never arise from `lineaxpr.materialize` (which always vmaps) and
+# are rejected by the table.
 _BE_SCATTER_FORMS = {
-    # scatter_scalar: scatter one scalar per index position.
+    # scatter_scalar: one scalar per scatter index.
     ((0,),   (1,),    (1,)):    False,
     # kept-window single-shot: one start index + a kept window of size
-    # K. `start + arange(K)` is the synthesised output range.
+    # K. We synthesise `start + arange(K)` as the output range.
     ((0, 1), (),      (1,)):    True,
 }
+
+_GH_ISSUES = "https://github.com/jpbrodrick89/lineaxpr/issues"
 
 
 @scatter_add_op.register(BEllpack)  # pyrefly: ignore [bad-argument-type]
 def _(updates, *, n, operand, scatter_indices, **params):
+    # Cheap structural rejections first.
+    if updates.n_batch > 1:
+        raise NotImplementedError(
+            f"scatter_add on BEllpack with more than one batch axis "
+            f"(updates.n_batch={updates.n_batch}) is not supported. "
+            f"If you require this, please raise a github issue at {_GH_ISSUES} "
+            f"detailing your use case."
+        )
+    if not updates.transposed:
+        raise NotImplementedError(
+            f"scatter_add on BEllpack requires updates.transposed=True "
+            f"(V-at-axis-0 convention) under vmap; got transposed=False. "
+            f"If you require this, please raise a github issue at {_GH_ISSUES} "
+            f"detailing your use case."
+        )
     dnums = params["dimension_numbers"]
     form = (dnums.update_window_dims,
             dnums.inserted_window_dims,
             dnums.scatter_dims_to_operand_dims)
     if form not in _BE_SCATTER_FORMS:
         raise NotImplementedError(
-            f"BE scatter-add: unhandled dnums {dnums}. "
-            f"Aspirational targets: 2D point-scatter "
-            f"(uw=(), iw=(0,1), sd=(0,1) — HADAMALS-class for BE updates), "
-            f"multi-element kept-window scatter "
-            f"(uw=(0,?), iw=(1,), sd=(1,) — `arr.at[idx].add(rows)` on 2D op), "
-            f"nested-vmap scatter (e.g. uw=(0,1) iw=(2,) sd=(2,) — the "
-            f"parametric form generalises trivially but the semantics split "
-            f"on `operand.ndim`: when operand carries the inner batch axis "
-            f"(operand.ndim > len(sd) + (1 if T else 0)) each batch scatters "
-            f"independently and the build must PRESERVE batch_shape in the "
-            f"output BE; our current build collapses batches into bands, "
-            f"only correct when operand has no extra batch axes). "
-            f"See ellpack_indexing.py:scatter_add_op."
+            f"scatter_add on BEllpack: unsupported dimension numbers "
+            f"{dnums}. Supported forms (post-vmap): "
+            f"scatter_scalar (uw=(0,), iw=(1,), sd=(1,)) and kept-window "
+            f"single-shot (uw=(0,1), iw=(), sd=(1,)). "
+            f"If you require this, please raise a github issue at {_GH_ISSUES} "
+            f"detailing your use case."
         )
     kept_single = _BE_SCATTER_FORMS[form]
 
-    # All recognised forms are vmap-shifted with V at axis 0 of the
-    # dense view of `updates` — which corresponds to
-    # `updates.transposed=True`. JAX's vmap canonicalises to T=True
-    # before scatter_add, but assert defensively so a future upstream
-    # rule that drops the flag surfaces here rather than silently
-    # producing wrong output.
-    if not updates.transposed:
-        raise NotImplementedError(
-            f"BE scatter-add requires updates.transposed=True (V at axis 0 "
-            f"of dense view); got T=False. dnums={dnums}. Upstream rule may "
-            f"have dropped the flag — see CLAUDE.md `BE_T + BE_F is a code "
-            f"smell`."
-        )
-
-    # V at axis 0, out_size at trailing axis of the V-batched operand.
+    # V at axis 0, out_size at the trailing axis of the V-batched operand.
     out_size = operand.shape[1]
 
-    # Anything that isn't a tracer is concrete (np.ndarray or concrete
-    # jax.Array). Materialise to np.ndarray so the structural path's
-    # np ops (unique, bincount, argsort) work uniformly. `np.asarray`
-    # is a no-op on np.ndarray and a cheap host view on concrete
-    # jax.Array (no-op on CPU).
+    # Materialise concrete indices to np.ndarray so the structural
+    # path's np ops (unique, bincount, argsort) work uniformly.
+    # Tracers fall through and route to BCOO.
     if not isinstance(scatter_indices, jax.core.Tracer):
         scatter_indices = np.asarray(scatter_indices)
 
-    # Our form table only matches 0-1 V-layer dnums (`uw=(0,)` or
-    # `uw=(0,1)`); nested-vmap dnums with more V layers raise NotImpl
-    # above. Within those forms, updates.n_batch can be 0 (no scatter
-    # batching) or 1 (one scatter-dim batch axis, e.g. _SYN_SCATTER_COMPACT_DUP
-    # with B = perms.shape[0]). n_batch >= 2 would mean multiple
-    # scatter-dim batch axes (plausible from e.g. 2D-perms-then-sum
-    # patterns) and isn't observed in any current test or in the sweep.
-    if updates.n_batch > 1:
-        raise NotImplementedError(
-            f"BE scatter-add with updates.n_batch={updates.n_batch} > 1 "
-            f"not observed in practice. Build path supports it via flatten "
-            f"if needed; restore by reshaping scatter_indices and updates "
-            f"leading n_batch axes to a single batch of size "
-            f"prod(batch_shape). See ellpack_indexing.py:scatter_add_op."
-        )
-
-    # Per-slice output-position array (*batch, K):
+    # Per-slice output positions `(*batch, K)`.
     #   scatter_scalar:           idx[..., 0]
-    #   kept-window single-shot:  idx[..., 0, None] + arange(K)
-    # `arange` mirrors the input library so np.ndarray inputs stay
-    # np.ndarray (the structural path's isinstance gate).
+    #   kept-window single-shot:  start + arange(K)
+    # `arange` mirrors the input library so np.ndarray inputs stay np.
     if kept_single:
         K = updates.out_size
         arange_lib = np if isinstance(scatter_indices, np.ndarray) else jnp
@@ -374,10 +344,9 @@ def _(updates, *, n, operand, scatter_indices, **params):
     else:
         batched_out_idx = scatter_indices[..., 0]
 
-    # ---- Structural BE path ------------------------------------------
-    # Static, contiguous, equal-mult per slice → emit a single merged
-    # BE. `unique_hint=True` short-circuits the equal-mult check when
-    # indices are known unique (eqn-level flag, or synthesised by us).
+    # Structural BE path: static indices, contiguous + equal-multiplicity
+    # across all slices → merged BE with widened k. unique_hint skips
+    # the equal-mult check for known-unique indices.
     if isinstance(batched_out_idx, np.ndarray):
         idx_2d = (batched_out_idx if batched_out_idx.ndim == 2
                   else batched_out_idx[None, :])
@@ -388,9 +357,7 @@ def _(updates, *, n, operand, scatter_indices, **params):
             return _be_build_from_order_stack(
                 updates, order_stack, start, out_size)
 
-    # ---- BCOO fallback -----------------------------------------------
-    # Non-contiguous / unequal-mult / disagreeing slices / traced
-    # indices: emit BCOO per slice + concat. Output carries potential
+    # BCOO fallback: per-slice remap + concat. Carries possible
     # duplicate indices; densification accumulates them.
     if updates.n_batch == 0:
         return _be_scatter_remap_to_bcoo(updates, batched_out_idx, out_size)
