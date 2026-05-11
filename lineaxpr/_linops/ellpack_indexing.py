@@ -329,13 +329,18 @@ def _(updates, *, n, operand, scatter_indices, **params):
 def _try_structural_be(slices, per_slice_idx, out_idx_for, out_size):
     """Return a single merged BE if the per-slice scatter pattern is
     contiguous with equal multiplicity and all slices agree on
-    `(start, K, dup)`. Else None (caller falls back to BCOO)."""
+    `(start, K, dup)`. Else None (caller falls back to BCOO).
+
+    All slices share `ep.out_size`, `ep.in_size`, `ep.transposed`
+    (invariant of `_bellpack_unbatch`); only `data` and per-batch
+    `in_cols` vary."""
+    src_out_size = slices[0].out_size
     # Convert each slice's out_idx to a static np array. Any tracer
     # → bail out.
     try:
         per_slice_idx_np = tuple(
-            np.asarray(out_idx_for(idx, ep.out_size))
-            for ep, idx in zip(slices, per_slice_idx)
+            np.asarray(out_idx_for(idx, src_out_size))
+            for idx in per_slice_idx
         )
     except (jax.errors.TracerArrayConversionError, TypeError):
         return None
