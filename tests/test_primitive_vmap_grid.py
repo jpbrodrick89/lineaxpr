@@ -261,6 +261,23 @@ def test_scatter_at_2d_gather_2d_idx(seed_kind, in_ax, out_ax):
 
 
 @pytest.mark.parametrize("seed_kind,in_ax,out_ax", GRIDGRID)
+def test_scatter_at_unique_perm(seed_kind, in_ax, out_ax):
+    """`arr.at[perm].add(x[in_idx], unique_indices=True)` — perm is a
+    full permutation of [0, n) and the user opts in via
+    `unique_indices=True`. With BE updates from the upstream gather,
+    the BE scatter handler routes through `_be_build_via_scatter`
+    (scatter-set, no argsort)."""
+    n = 6
+    y = jnp.linspace(0.1, 1.0, n)
+    out_perm = np.array([4, 2, 1, 0, 3, 5])
+    in_idx = jnp.array([5, 0, 3, 2, 1, 4])
+    _check("scatter_at_unique_perm",
+           lambda x: jnp.zeros(n).at[out_perm].add(
+               x[in_idx], unique_indices=True),
+           y, seed_kind, in_ax, out_ax)
+
+
+@pytest.mark.parametrize("seed_kind,in_ax,out_ax", GRIDGRID)
 def test_scatter_at_static_slice(seed_kind, in_ax, out_ax):
     """`arr.at[i:j].add(x[:k])` — static slice. JAX lowers via scatter_add
     with kept-window single-shot dnums (uw=(0,) iw=() sd=(0,)); vmap

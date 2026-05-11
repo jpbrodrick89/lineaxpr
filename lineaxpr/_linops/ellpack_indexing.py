@@ -13,8 +13,7 @@ import numpy as np
 from jax.experimental import sparse
 
 from .base import gather_op, scatter_add_op
-from .bcoo_extend import _bcoo_concat
-from .ellpack import BEllpack, _bellpack_unbatch, ColArr
+from .ellpack import BEllpack, ColArr
 
 
 @gather_op.register(BEllpack) # pyrefly: ignore [bad-argument-type]
@@ -162,30 +161,48 @@ def _(op, *, n, start_indices, **params):
     return dense[row_idx]
 
 
-def _detect_be_structure(idx_2d, *, unique_hint=False):
-    """Check if every row of `idx_2d` (shape `(B, K)`) maps to the SAME
-    contiguous range `[start, start + K_unique)` with the SAME
-    multiplicity `dup` per position. Return `(start, K_unique, dup,
-    order_stack)` where `order_stack[b, r, d]` is the source row in
-    slice b contributing the d-th hit to output row `start + r`. Else
-    return None.
+def _try_unique_perm(batched_out_idx, out_size):
+    """If `batched_out_idx` represents a unique-permutation scatter
+    pattern (each batch's indices a contiguous unique range
+    `[start, start+K)`), return `(start, K)`. Else None.
 
-    `unique_hint=True` skips the equal-mult check (dup=1 by hypothesis)
-    and uses a vectorised min/max + argsort across all rows — valid
-    when the caller knows indices are unique (eqn-level
-    `unique_indices=True` or our synthesised `start + arange(K)`)."""
-    if idx_2d.size == 0:
-        return None
-    if unique_hint:
+    Two cases:
+    - Static np.ndarray indices: verify per-row that
+      `max - min + 1 == K` AND all rows share `(start, K)` (no duplicates
+      implied by the caller's `unique_hint=True`).
+    - Traced jax.Array indices: can't inspect values, so only the
+      full-coverage case fires (`K == out_size` ⇒ `start = 0` by
+      shape). For partial coverage, `start` is traced and BE can't
+      hold a traced start_row → caller falls back to BCOO."""
+    if isinstance(batched_out_idx, np.ndarray):
+        idx_2d = (batched_out_idx if batched_out_idx.ndim == 2
+                  else batched_out_idx[None, :])
         K = idx_2d.shape[1]
+        if K == 0:
+            return None
         mins = idx_2d.min(axis=1)
         maxs = idx_2d.max(axis=1)
-        # Same start + same coverage range across all rows ⇒ structural.
         if not ((mins == mins[0]).all() and (maxs - mins + 1 == K).all()):
             return None
-        order_stack = np.argsort(idx_2d, axis=1, kind="stable")[..., None]
-        return int(mins[0]), K, 1, order_stack
-    # General path: per-row np.unique. No batched equivalent.
+        return int(mins[0]), K
+    # Traced: only full-coverage fast path.
+    K = batched_out_idx.shape[-1]
+    if K != out_size:
+        return None
+    return 0, K
+
+
+def _detect_be_structure(idx_2d):
+    """Check if every row of `idx_2d` (shape `(B, K)`) maps to the SAME
+    contiguous range `[start, start + K_unique)` with the SAME
+    multiplicity `dup` per position. Return `(start, order_stack)`
+    where `order_stack[b, r, d]` is the source row in slice b
+    contributing the d-th hit to output row `start + r`. Else None.
+
+    Used for the dup>=1 case. The unique (dup=1) case is handled
+    earlier via `_try_unique_perm` + scatter-based build."""
+    if idx_2d.size == 0:
+        return None
     rows = []
     for row in idx_2d:
         unique_out, inverse = np.unique(row, return_inverse=True)
@@ -200,9 +217,69 @@ def _detect_be_structure(idx_2d, *, unique_hint=False):
                      np.argsort(inverse, kind="stable").reshape(K_b, dup_b)))
     if len({r[:3] for r in rows}) != 1:
         return None  # slices disagree
-    start, K_unique, dup, _ = rows[0]
+    start = rows[0][0]
     order_stack = np.stack([r[3] for r in rows], axis=0)
-    return start, K_unique, dup, order_stack
+    return start, order_stack
+
+
+def _be_build_via_scatter(updates, batched_perm, start, K, out_size):
+    """Build the merged BE for a unique-permutation scatter. Each row
+    of `batched_perm` (shape `(B, K)`) is a permutation of
+    `[start, start + K)`. Output BE has `start_row=start`,
+    `end_row=start+K`, `k = B * updates.k`.
+
+    Uses scatter (`.at[].set()`) instead of argsort+gather — exactly
+    the dual representation of the inverse permutation. Works for both
+    np.ndarray (static) and jax.Array (traced) `batched_perm`."""
+    B = batched_perm.shape[0]
+    ep_k = updates.k
+    k_out = B * ep_k
+    is_traced = not isinstance(batched_perm, np.ndarray)
+
+    # Normalise data to (B, K[, ep_k]). updates.out_size == K by
+    # construction of `batched_perm` (one perm position per source row).
+    data_b = updates.data if updates.n_batch == 1 else updates.data[None]
+    local_perm = batched_perm - start  # (B, K), values in [0, K)
+    batch_idx_lib = jnp if is_traced else np
+    batch_idx = batch_idx_lib.arange(B)[:, None]
+
+    # Data scatter: out_data_b[b, local_perm[b, k], ...] = data_b[b, k, ...].
+    # updates.data is always a tracer/jax under linearize, so use jnp.
+    out_shape = (B, K) + ((ep_k,) if ep_k > 1 else ())
+    out_data_b = (jnp.zeros(out_shape, dtype=updates.data.dtype)
+                  .at[batch_idx, local_perm].set(data_b))
+    # Transpose to (K, B[, ep_k]) → reshape to (K, k_out). Band order
+    # is (b, k_idx) with b outermost, matching `_be_build_from_order_stack`.
+    perm = (1, 0) if ep_k == 1 else (1, 0, 2)
+    new_data = out_data_b.transpose(*perm)
+    if ep_k > 1:
+        new_data = new_data.reshape(K, k_out)
+    if k_out == 1:
+        new_data = new_data.reshape(K)
+
+    # in_cols: B * ep_k bands. Iterate (b, col) outer-to-inner. Preserve
+    # np.ndarray for static perms so downstream BE optimisations that
+    # check `isinstance(col, np.ndarray)` still fire.
+    new_in_cols: list[ColArr] = []
+    for b in range(B):
+        for col in updates.in_cols:
+            col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
+            src = col_np if col_np.ndim == 1 else col_np[b]
+            if is_traced:
+                buf = (jnp.zeros(K, dtype=col_np.dtype)
+                       .at[local_perm[b]].set(src))
+                new_in_cols.append(buf.astype(jnp.int64))
+            else:
+                buf = np.zeros(K, dtype=col_np.dtype)
+                buf[local_perm[b]] = src
+                new_in_cols.append(buf.astype(np.intp))
+
+    return BEllpack(
+        start_row=start, end_row=start + K,
+        in_cols=tuple(new_in_cols), data=new_data,
+        out_size=out_size, in_size=updates.in_size,
+        transposed=updates.transposed,
+    )
 
 
 def _be_build_from_order_stack(updates, order_stack, start, out_size):
@@ -255,24 +332,32 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     )
 
 
-def _be_scatter_remap_to_bcoo(ep, out_idx_flat, out_size):
-    """Convert a single unbatched BE to BCOO and remap its OUT axis
-    through `out_idx_flat`. Output BCOO shape is `(in_size, out_size)`
-    for T=True (V at axis 0) and `(out_size, in_size)` for T=False
-    (V at axis -1)."""
-    bc = ep.to_bcoo()
-    if ep.transposed:
-        # to_bcoo() at T=True produces LOGICAL (V/in, struct/out) layout;
-        # OUT is at index 1 of indices.
-        new_out = out_idx_flat[bc.indices[:, 1]]
-        new_indices = jnp.stack([bc.indices[:, 0], new_out], axis=1)
-        return sparse.BCOO((bc.data, new_indices),
-                           shape=(ep.in_size, out_size))
-    # T=False: canonical (struct/out, in) layout; OUT is at index 0.
-    new_out = out_idx_flat[bc.indices[:, 0]]
-    new_indices = jnp.stack([new_out, bc.indices[:, 1]], axis=1)
-    return sparse.BCOO((bc.data, new_indices),
-                       shape=(out_size, ep.in_size))
+def _be_scatter_remap_to_bcoo(updates, batched_out_idx, out_size):
+    """Remap a BE's scatter to BCOO. Handles n_batch=0 and n_batch=1
+    uniformly by operating on the batched `to_bcoo()` indices directly.
+
+    `updates` must be T=True (asserted upstream). The BCOO layout from
+    `BEllpack.to_bcoo()` is then `(in/V, [batch,] struct/out)` with
+    struct at the trailing axis of `bc.indices`. We remap struct to
+    output positions and (for n_batch=1) collapse the batch axis into
+    nse — duplicate indices are accumulated by downstream
+    densification. Output BCOO shape: `(in_size, out_size)`.
+
+    `batched_out_idx` shape: (K,) for n_batch=0, (B, K) for n_batch=1.
+    May be np.ndarray (static) or jax.Array; we promote to jax for
+    indexing because `bc.indices` is jax-traced under jit."""
+    bc = updates.to_bcoo()
+    out_idx = jnp.asarray(batched_out_idx)  # np → jax for jax-traced index
+    in_idx = bc.indices[..., 0]
+    struct_idx = bc.indices[..., -1]
+    if updates.n_batch == 0:
+        new_out = out_idx[struct_idx]
+    else:
+        b_idx = bc.indices[..., 1]
+        new_out = out_idx[b_idx, struct_idx]
+    new_indices = jnp.stack([in_idx, new_out], axis=-1)
+    return sparse.BCOO(
+        (bc.data, new_indices), shape=(updates.in_size, out_size))
 
 
 # Vmap-shifted dnums forms the BE scatter_add handler recognises.
@@ -323,8 +408,8 @@ def _(updates, *, n, operand, scatter_indices, **params):
         )
     kept_single = _BE_SCATTER_FORMS[form]
 
-    # V at axis 0, out_size at the trailing axis of the V-batched operand.
-    out_size = operand.shape[1]
+    # `out_size` is the size of operand's scatter target axis.
+    out_size = operand.shape[form[2][0]]  # form[2] is `sd`
 
     # Materialise concrete indices to np.ndarray so the structural
     # path's np ops (unique, bincount, argsort) work uniformly.
@@ -344,26 +429,36 @@ def _(updates, *, n, operand, scatter_indices, **params):
     else:
         batched_out_idx = scatter_indices[..., 0]
 
-    # Structural BE path: static indices, contiguous + equal-multiplicity
-    # across all slices → merged BE with widened k. unique_hint skips
-    # the equal-mult check for known-unique indices.
+    # Unique-permutation fast path: when indices are known unique
+    # (kept_single by construction, or eqn-level unique_indices=True)
+    # the scatter is a contiguous row reshuffle and we can build the BE
+    # directly via scatter on data and in_cols — no argsort needed.
+    # Works for both static (np.ndarray) and traced (jax.Array, when
+    # K == out_size) indices.
+    unique_hint = kept_single or params.get("unique_indices", False)
+    if unique_hint:
+        detection = _try_unique_perm(batched_out_idx, out_size)
+        if detection is not None:
+            start, K = detection
+            perm_2d = (batched_out_idx if batched_out_idx.ndim == 2
+                       else batched_out_idx[None, :])
+            return _be_build_via_scatter(
+                updates, perm_2d, start, K, out_size)
+
+    # General structural path: static indices, contiguous + equal
+    # multiplicity (dup>=1) across all slices → merged BE via
+    # argsort-based gather.
     if isinstance(batched_out_idx, np.ndarray):
         idx_2d = (batched_out_idx if batched_out_idx.ndim == 2
                   else batched_out_idx[None, :])
-        unique_hint = kept_single or params.get("unique_indices", False)
-        detection = _detect_be_structure(idx_2d, unique_hint=unique_hint)
+        detection = _detect_be_structure(idx_2d)
         if detection is not None:
-            start, _K, _dup, order_stack = detection
+            start, order_stack = detection
             return _be_build_from_order_stack(
                 updates, order_stack, start, out_size)
 
-    # BCOO fallback: per-slice remap + concat. Carries possible
+    # BCOO fallback: one batched-direct remap. Indices from
+    # `BEllpack.to_bcoo()` already enumerate all entries across batches,
+    # so we don't need to unbatch + concat. Output carries possible
     # duplicate indices; densification accumulates them.
-    if updates.n_batch == 0:
-        return _be_scatter_remap_to_bcoo(updates, batched_out_idx, out_size)
-    slices = _bellpack_unbatch(updates)
-    bcoo_pieces = [
-        _be_scatter_remap_to_bcoo(ep, batched_out_idx[b], out_size)
-        for b, ep in enumerate(slices)
-    ]
-    return _bcoo_concat(bcoo_pieces, shape=bcoo_pieces[0].shape)
+    return _be_scatter_remap_to_bcoo(updates, batched_out_idx, out_size)
