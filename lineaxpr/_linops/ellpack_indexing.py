@@ -6,6 +6,7 @@ base functions defined in _linops/base.py.
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 from jax import lax
 import numpy as np
@@ -161,6 +162,70 @@ def _(op, *, n, start_indices, **params):
     return dense[row_idx]
 
 
+def _detect_contiguous_equal_mult(idx_np):
+    """If `idx_np` (1D) maps to a contiguous output range
+    `[start, start + K)` with the same multiplicity `dup` at every
+    unique position, return `(start, K, dup, order)` where `order` is
+    shape `(K, dup)` and `order[r, d]` is the source row that
+    contributes the d-th hit to output row `start + r`. Else None."""
+    if idx_np.size == 0:
+        return None
+    unique_out, inverse = np.unique(idx_np, return_inverse=True)
+    K = int(unique_out.shape[0])
+    if int(unique_out[-1] - unique_out[0]) + 1 != K:
+        return None  # not contiguous
+    counts = np.bincount(inverse, minlength=K)
+    if int(counts.min()) != int(counts.max()):
+        return None  # unequal multiplicity
+    dup = int(counts[0])
+    order = np.argsort(inverse, kind="stable").reshape(K, dup)
+    return int(unique_out[0]), K, dup, order
+
+
+def _be_remap_static(ep, start, K, dup, order, out_size):
+    """Build a BE from `ep` scattered onto `[start, start + K)` using
+    the static `order` (shape `(K, dup)`). Output has `k = ep.k * dup`
+    bands — in_cols and data stacked along the band axis by the
+    dup-grouping."""
+    new_in_cols: list[ColArr] = []
+    for d in range(dup):
+        src = order[:, d]
+        for col in ep.in_cols:
+            col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
+            new_in_cols.append(col_np[src].astype(np.intp))
+    k_out = dup * ep.k
+    new_vals = ep.data[order]
+    if ep.k > 1:
+        new_vals = new_vals.reshape(K, k_out)
+    if k_out == 1:
+        new_vals = new_vals.reshape(K)
+    return BEllpack(
+        start_row=start, end_row=start + K,
+        in_cols=tuple(new_in_cols), data=new_vals,
+        out_size=out_size, in_size=ep.in_size,
+        transposed=ep.transposed,
+    )
+
+
+def _be_stack_by_band(pieces):
+    """Merge BE pieces with identical
+    `(start_row, end_row, out_size, in_size, transposed)` by
+    concatenating their `in_cols` and `data` along the band axis.
+    `k_out = sum(p.k for p in pieces)`."""
+    if len(pieces) == 1:
+        return pieces[0]
+    first = pieces[0]
+    new_in_cols = tuple(c for p in pieces for c in p.in_cols)
+    new_data = jnp.concatenate(
+        [p.data if p.k > 1 else p.data[:, None] for p in pieces], axis=-1)
+    return BEllpack(
+        start_row=first.start_row, end_row=first.end_row,
+        in_cols=new_in_cols, data=new_data,
+        out_size=first.out_size, in_size=first.in_size,
+        transposed=first.transposed,
+    )
+
+
 def _be_scatter_remap_to_bcoo(ep, out_idx_flat, out_size):
     """Convert a single unbatched BE to BCOO and remap its OUT axis
     through `out_idx_flat`. Output BCOO shape is `(in_size, out_size)`
@@ -220,40 +285,73 @@ def _(updates, *, n, operand, scatter_indices, **params):
     vmapped = scatter_scalar_vmapped or kept_single_shot_vmapped
     out_size = operand.shape[1] if vmapped else operand.shape[0]
 
-    # Synthesise per-row output positions: scatter_scalar gathers from
-    # scatter_indices; kept-window single-shot emits a contiguous range
-    # `start + arange(K)` where K = updates.out_size. For the n_batch>=1
-    # case, scatter_indices may itself carry a per-slice axis — handled
-    # below per-slice. For the n_batch=0 case, scatter_indices is 1D
-    # (or scalar-with-extra-axis) and we use the global flat form.
-    def _out_idx_for_slice(idx_slice, k):
-        """Per-slice scatter-position vector."""
+    # Synthesise per-slice output-position vector. For scatter_scalar
+    # this is just the scatter_indices column flattened. For kept-window
+    # single-shot it's `start + arange(K)` (a synthetic contiguous range
+    # derived from the single start index).
+    def out_idx_for(idx_slice, k):
         if scatter_scalar_unbatched or scatter_scalar_vmapped:
             return idx_slice[..., 0].reshape(-1)
-        # kept-window single-shot: one start + arange(k).
         start = idx_slice.reshape(-1)[0]
         return start + jnp.arange(k, dtype=idx_slice.dtype)
 
-    if updates.n_batch == 0:
-        return _be_scatter_remap_to_bcoo(
-            updates, _out_idx_for_slice(scatter_indices, updates.out_size),
-            out_size)
+    # Unbatched (n_batch=0) is the trivial 1-slice case. Batched
+    # (n_batch>=1) carries the per-slice axis on scatter_indices.
+    slices = ((updates,) if updates.n_batch == 0
+              else _bellpack_unbatch(updates))
+    per_slice_idx = ((scatter_indices,) if updates.n_batch == 0
+                     else tuple(scatter_indices[b] for b in range(len(slices))))
 
-    # n_batch >= 1: per-slice BCOO emit + concat. Replaces the prior
-    # static-BE-pieces path (which used `_add_chain` for a structural BE
-    # output) with a uniform BCOO concat. The static path required
-    # contiguous-and-equal-multiplicity scatter indices per slice (a
-    # narrow pattern) and the BE-output advantage hasn't proven decisive
-    # in benchmarks; BCOO is simpler and covers all cases.
-    slices = _bellpack_unbatch(updates)
+    # ---- Structural BE path ------------------------------------------
+    # When scatter_indices are statically inspectable and every slice
+    # maps to the SAME contiguous output range `[start, start+K)` with
+    # the SAME per-position multiplicity `dup`, the scatter is a
+    # row-reshuffle (with band-widening for dup>1). Emit a single BE
+    # with `k = sum_b(ep.k * dup)` and skip BCOO entirely.
+    structural = _try_structural_be(
+        slices, per_slice_idx, out_idx_for, out_size)
+    if structural is not None:
+        return structural
+
+    # ---- BCOO fallback -----------------------------------------------
+    # Non-contiguous, unequal multiplicity, mismatched per-slice ranges,
+    # or traced indices: emit BCOO per slice and concat. Output carries
+    # potential duplicate indices; densification accumulates them.
     bcoo_pieces = [
-        _be_scatter_remap_to_bcoo(
-            ep, _out_idx_for_slice(scatter_indices[b_idx], ep.out_size),
-            out_size)
-        for b_idx, ep in enumerate(slices)
+        _be_scatter_remap_to_bcoo(ep, out_idx_for(idx, ep.out_size), out_size)
+        for ep, idx in zip(slices, per_slice_idx)
     ]
-    return _bcoo_concat(
-        bcoo_pieces,
-        shape=bcoo_pieces[0].shape if bcoo_pieces
-        else (out_size, updates.in_size),
-    )
+    if len(bcoo_pieces) == 1:
+        return bcoo_pieces[0]
+    return _bcoo_concat(bcoo_pieces, shape=bcoo_pieces[0].shape)
+
+
+def _try_structural_be(slices, per_slice_idx, out_idx_for, out_size):
+    """Return a single merged BE if the per-slice scatter pattern is
+    contiguous with equal multiplicity and all slices agree on
+    `(start, K, dup)`. Else None (caller falls back to BCOO)."""
+    # Convert each slice's out_idx to a static np array. Any tracer
+    # → bail out.
+    try:
+        per_slice_idx_np = tuple(
+            np.asarray(out_idx_for(idx, ep.out_size))
+            for ep, idx in zip(slices, per_slice_idx)
+        )
+    except (jax.errors.TracerArrayConversionError, TypeError):
+        return None
+    # Detect contiguous + equal-mult per slice. Any failure → bail.
+    infos: list[tuple[int, int, int, np.ndarray]] = []
+    for idx_np in per_slice_idx_np:
+        info = _detect_contiguous_equal_mult(idx_np)
+        if info is None:
+            return None
+        infos.append(info)
+    # All slices must agree on (start, K, dup).
+    if len({i[:3] for i in infos}) != 1:
+        return None
+    start, K, dup, _ = infos[0]
+    pieces = [
+        _be_remap_static(ep, start, K, dup, info[3], out_size)
+        for ep, info in zip(slices, infos)
+    ]
+    return _be_stack_by_band(pieces)
