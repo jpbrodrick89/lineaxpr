@@ -45,7 +45,7 @@ def _(op, *, n, start_indices, **params):
                 if not idx_static and isinstance(c_full, np.ndarray):
                     c_full = jnp.asarray(c_full)
                 new_in_cols.append(c_full[row_flat, col_flat].reshape(leading))
-            vals = op.data_2d[row_flat, col_flat]
+            vals = op.data[row_flat, col_flat]
             vals = vals.reshape(leading + (op.k,))
             return BEllpack(
                 start_row=0, end_row=new_out,
@@ -123,7 +123,7 @@ def _(op, *, n, start_indices, **params):
                 gathered = jnp.asarray(cr)[local_clipped].reshape(
                     batch_shape + (N,))
             new_in_cols.append(gathered)
-        vals = op.data_2d[local_clipped].reshape(batch_shape + (N, op.k))
+        vals = op.data[local_clipped].reshape(batch_shape + (N, op.k))
         if mask is not None:
             mask_r = mask.reshape(batch_shape + (N,))
             vals = jnp.where(mask_r[..., None], vals, 0)
@@ -226,9 +226,9 @@ def _be_build_via_scatter(updates, batched_perm, start, K, out_size):
     k_out = B * ep_k
     is_traced = not isinstance(batched_perm, np.ndarray)
 
-    # Normalise data to (B, K, ep_k) uniformly via data_2d (which adds
-    # a trailing 1 axis for k=1).
-    d2d = updates.data_2d  # (B, K, ep_k) batched or (K, ep_k) unbatched
+    # Normalise data to (B, K, ep_k) uniformly. updates.data is always
+    # (*batch, nrows, ep_k); prepend a size-1 batch axis when unbatched.
+    d2d = updates.data  # (B, K, ep_k) batched or (K, ep_k) unbatched
     data_b = d2d if updates.n_batch == 1 else d2d[None]
     local_perm = batched_perm - start  # (B, K), values in [0, K)
     batch_idx_lib = jnp if is_traced else np
@@ -285,8 +285,9 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     ep_k = updates.k
     k_out = B * dup * ep_k
 
-    # Normalise data to (B, nrows, ep_k) via data_2d.
-    d2d = updates.data_2d
+    # Normalise data to (B, nrows, ep_k); prepend a size-1 batch axis
+    # when the updates BE is unbatched.
+    d2d = updates.data
     data_b = d2d if updates.n_batch == 1 else d2d[None]
 
     # Data: one fancy-gather → transpose+flatten band dims.

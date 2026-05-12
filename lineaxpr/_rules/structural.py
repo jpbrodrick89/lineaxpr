@@ -89,7 +89,7 @@ def _concatenate_rule(invals, traced, n, **params):
             # through to dense.
             max_k = max(v.k for v in invals)
             def _widen_values_batch(v):
-                vals = v.data_2d
+                vals = v.data
                 if v.k < max_k:
                     pad = [(0, 0)] * vals.ndim
                     pad[-1] = (0, max_k - v.k)
@@ -176,7 +176,7 @@ def _concatenate_rule(invals, traced, n, **params):
             # (shorter operands pad with -1 sentinels + 0 values).
             max_k = max(v.k for v in invals)
             def _widen_values(v):
-                vals = v.data_2d
+                vals = v.data
                 if v.k < max_k:
                     pad = [(0, 0)] * vals.ndim
                     pad[-1] = (0, max_k - v.k)

@@ -187,13 +187,6 @@ class BEllpack:
         return self.nrows * self.k
 
     @property
-    def data_2d(self):
-        """Alias for `.data` retained transiently for callers being
-        migrated. Storage is now uniformly `(*batch, nrows, k)`, so
-        `.data` and `.data_2d` are identical."""
-        return self.data
-
-    @property
     def dtype(self):
         return self.data.dtype
 

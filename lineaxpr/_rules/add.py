@@ -111,10 +111,10 @@ def _broadcast_be_to_batch(be, target_batch_shape):
     if not all(s == t or s == 1 for s, t in
                zip(be.batch_shape, target_batch_shape)):
         return None
-    # Broadcast values (always 2D via .data_2d; _normalize_data
+    # Broadcast values (always 2D via .data; _normalize_data
     # squeezes for k=1 storage).
     new_values = jnp.broadcast_to(
-        be.data_2d, target_batch_shape + (be.nrows, be.k))
+        be.data, target_batch_shape + (be.nrows, be.k))
     # Broadcast cols.
     new_in_cols: list[ColArr] = []
     for c in be.in_cols:
@@ -204,9 +204,9 @@ def _slice_be_rows(ep, lo, hi):
         c[rel_lo:rel_hi] if c.ndim == 1 else c[..., rel_lo:rel_hi]
         for c in ep.in_cols
     )
-    # data_2d is always 2D matrix-shape; nrows axis is at n_batch.
+    # data is always (*batch, nrows, k); slice the nrows axis at n_batch.
     sl = (slice(None),) * ep.n_batch + (slice(rel_lo, rel_hi), slice(None))
-    new_values = ep.data_2d[sl]
+    new_values = ep.data[sl]
     return BEllpack(lo, hi, new_in_cols, new_values,
                    ep.out_size, ep.in_size, batch_shape=ep.batch_shape)
 
@@ -279,7 +279,7 @@ def _add_be_dedup(vals, first, n):
             s1 = bool(np.all(np.diff(order1) >= 0)) if len(order1) > 1 else True
             s2 = bool(np.all(np.diff(order2) >= 0)) if len(order2) > 1 else True
             def _ov(v):
-                return v.data_2d
+                return v.data
             v1r = _ov(v1).at[..., order1].get(
                 unique_indices=True, indices_are_sorted=s1)
             v2r = _ov(v2).at[..., order2].get(
@@ -306,7 +306,7 @@ def _add_be_dedup(vals, first, n):
     band_idx = 0
     for v in vals:
         for b in range(v.k):
-            vals_b = v.data_2d[..., b]
+            vals_b = v.data[..., b]
             g = int(inverse[band_idx])
             if group_values[g] is None:
                 group_values[g] = vals_b
@@ -358,7 +358,7 @@ def _add_be_overlap_merge(ep1, ep2, n):
                 np.full(p.nrows, -1, dtype=np.intp) for _ in range(extra_k)
             )
             extra_vals = jnp.zeros((p.nrows, extra_k), dtype=p.data.dtype)
-            base = p.data_2d
+            base = p.data
             padded.append(BEllpack(
                 p.start_row, p.end_row,
                 p.in_cols + extra_cols,
@@ -499,7 +499,7 @@ def _(a, b, n):
                         unique_keys.add(_col_key(c))
                 if len(unique_keys) >= a.in_size:
                     band_axis = a.n_batch + 1
-                    parts = [v.data_2d for v in traced_be]
+                    parts = [v.data for v in traced_be]
                     new_values = jnp.concatenate(parts, axis=band_axis)
                     widened = BEllpack(
                         a.start_row, a.end_row,
@@ -689,7 +689,7 @@ def _add_rule_canonical(invals, traced, n):
         # Values shape for n_batch=0 is (nrows,) for k=1 or (nrows, k)
         # for k>=2; concat along the band axis (axis=1 i.e. the k dim).
         # For batched values (n_batch>0) the band axis is n_batch+1.
-        parts = [v.data_2d for v in vals]
+        parts = [v.data for v in vals]
         new_values = jnp.concatenate(parts, axis=band_axis) if len(parts) > 1 else parts[0]
         return _densify_if_wider_than_dense(BEllpack(
             first.start_row, first.end_row,
@@ -715,7 +715,7 @@ def _add_rule_canonical(invals, traced, n):
         )
         if abut:
             k_new = first.k
-            parts = [v.data_2d for v in sorted_vals]
+            parts = [v.data for v in sorted_vals]
             new_values = jnp.concatenate(parts, axis=0)
             new_in_cols: list[ColArr] = []
             for b in range(k_new):
