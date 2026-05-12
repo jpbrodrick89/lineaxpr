@@ -38,10 +38,7 @@ def _(op, *, n, **params):
             new_batch = full_new[1:-1]
             new_out = full_new[-1]
             target_data_shape = new_batch + (new_out,)
-            if op.k == 1:
-                new_values = op.data.reshape(target_data_shape)
-            else:
-                new_values = op.data.reshape(target_data_shape + (op.k,))
+            new_values = op.data_2d.reshape(target_data_shape + (op.k,))
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, np.ndarray):
@@ -71,10 +68,7 @@ def _(op, *, n, **params):
                 and full_new[1] == int(np.prod(op.batch_shape)) * op.out_size):
             total = full_new[1]
             nrows = total
-            if op.k == 1:
-                new_values = op.data.reshape(nrows)
-            else:
-                new_values = op.data.reshape(nrows, op.k)
+            new_values = op.data_2d.reshape(nrows, op.k)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, np.ndarray):
@@ -116,10 +110,7 @@ def _(op, *, n, **params):
             and int(np.prod(op.batch_shape)) * op.out_size == int(new_sizes[0])):
         prod_b = int(np.prod(op.batch_shape))
         total = prod_b * op.out_size
-        if op.k == 1:
-            new_values = op.data.reshape(total)
-        else:
-            new_values = op.data.reshape(total, op.k)
+        new_values = op.data_2d.reshape(total, op.k)
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, slice):
@@ -153,10 +144,7 @@ def _(op, *, n, **params):
         A = int(new_sizes[0])
         B_out = int(new_sizes[1])
         new_batch = (A,)
-        if op.k == 1:
-            new_values = op.data.reshape(A, B_out)
-        else:
-            new_values = op.data.reshape(A, B_out, op.k)
+        new_values = op.data_2d.reshape(A, B_out, op.k)
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, slice):
@@ -182,10 +170,7 @@ def _(op, *, n, **params):
             and op.start_row == 0 and op.end_row == op.out_size):
         new_batch = tuple(new_sizes[:-1])
         prefix = (1,) * len(new_batch)
-        if op.k == 1:
-            new_values = op.data.reshape(prefix + (op.nrows,))
-        else:
-            new_values = op.data.reshape(prefix + (op.nrows, op.k))
+        new_values = op.data_2d.reshape(prefix + (op.nrows, op.k))
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, np.ndarray):
@@ -217,10 +202,7 @@ def _(op, *, n, **params):
             and all(s == 1 for s in new_sizes[1:])
             and op.start_row == 0 and op.end_row == op.out_size):
         new_batch = tuple(new_sizes[:-1])
-        if op.k == 1:
-            new_values = op.data.reshape(new_batch + (1,))
-        else:
-            new_values = op.data.reshape(new_batch + (1, op.k))
+        new_values = op.data_2d.reshape(new_batch + (1, op.k))
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, np.ndarray):
@@ -353,10 +335,7 @@ def _(op, *, n, **params):
         # `batch=(out_size,), in=in_size, out=1`.
         n_extra = len(full_shape) - 2
         new_batch = (op.out_size,) + (1,) * (n_extra - 1)
-        if op.k == 1:
-            new_data = op.data.reshape(op.out_size, *([1] * n_extra))
-        else:
-            new_data = op.data.reshape(op.out_size, *([1] * n_extra), op.k)
+        new_data = op.data_2d.reshape(op.out_size, *([1] * n_extra), op.k)
         new_in_cols = []
         for c in op.in_cols:
             if isinstance(c, np.ndarray):
@@ -444,17 +423,12 @@ def _(op, *, n, **params):
                 and full_shape_t[1] == op.shape[1]):
             B = int(full_shape_t[2])
             new_batch = (int(op.shape[1]),)  # original out becomes batch
-            # Data: (out, k) for k>=2 unbatched → (out, B, k) batched
-            # by broadcasting the new trailing tile axis. For k=1:
-            # (out,) → (out, B).
-            if op.k == 1:
-                expanded = jnp.expand_dims(op.data, axis=-1)
-                new_data = jnp.broadcast_to(expanded, op.data.shape + (B,))
-            else:
-                # data shape (out, k) → (out, B, k)
-                expanded = jnp.expand_dims(op.data, axis=-2)
-                target = op.data.shape[:-1] + (B,) + op.data.shape[-1:]
-                new_data = jnp.broadcast_to(expanded, target)
+            # Data: (out, k) unbatched → (out, B, k) batched by
+            # broadcasting the new B-tile axis between out and k.
+            d2d = op.data_2d  # (out, k)
+            expanded = jnp.expand_dims(d2d, axis=-2)
+            target = d2d.shape[:-1] + (B,) + d2d.shape[-1:]
+            new_data = jnp.broadcast_to(expanded, target)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, np.ndarray):
@@ -708,10 +682,7 @@ def _(op, *, n, **params):
             and all(s == 1 for s in shape[1:])
             and op.start_row == 0 and op.end_row == op.out_size):
         new_batch = tuple(shape[:-1])
-        if op.k == 1:
-            new_values = op.data.reshape(new_batch + (1,))
-        else:
-            new_values = op.data.reshape(new_batch + (1, op.k))
+        new_values = op.data_2d.reshape(new_batch + (1, op.k))
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             new_in_cols.append(c.reshape(new_batch + (1,) + c.shape[1:]))
@@ -733,18 +704,11 @@ def _(op, *, n, **params):
         new_batch = tuple(shape[:-1])
         new_out = int(shape[-1])
         N = op.out_size
-        if op.k == 1:
-            reshape_shape = (N,) + (1,) * (len(new_batch) - 1) + (1,)
-            new_values = jnp.broadcast_to(
-                op.data.reshape(reshape_shape),
-                new_batch + (new_out,),
-            )
-        else:
-            reshape_shape = (N,) + (1,) * (len(new_batch) - 1) + (1, op.k)
-            new_values = jnp.broadcast_to(
-                op.data.reshape(reshape_shape),
-                new_batch + (new_out, op.k),
-            )
+        reshape_shape = (N,) + (1,) * (len(new_batch) - 1) + (1, op.k)
+        new_values = jnp.broadcast_to(
+            op.data_2d.reshape(reshape_shape),
+            new_batch + (new_out, op.k),
+        )
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, np.ndarray):
@@ -902,7 +866,6 @@ def _(op, *, n, **params):
     # BEllpack row-sum (unbatched, axis 0): emit a BEllpack row-vector whose
     # bands hold per-col sums when static cols allow trace-time sparsity analysis.
     if tuple(axes) == (0,) and op.n_batch == 0:
-        k = op.k
         in_size = op.in_size
         per_band_cols = list(op.in_cols)
         if all(isinstance(c, np.ndarray) for c in per_band_cols):
@@ -912,7 +875,7 @@ def _(op, *, n, **params):
             uniq_cols, inverse = np.unique(cols_valid, return_inverse=True)
             n_groups = uniq_cols.shape[0]
             if 0 < n_groups < in_size:
-                vals_flat = op.data if k == 1 else op.data.T.reshape(-1)
+                vals_flat = op.data_2d.T.reshape(-1)
                 keep = np.nonzero(valid)[0]
                 vals_keep = jnp.take(vals_flat, jnp.asarray(keep)) if keep.shape[0] < cols_flat.shape[0] else vals_flat
                 summed = jnp.zeros((n_groups,), op.dtype).at[jnp.asarray(inverse)].add(vals_keep)
@@ -926,7 +889,7 @@ def _(op, *, n, **params):
                                data=summed.reshape(1, n_groups), out_size=1, in_size=in_size,
                                transposed=op.transposed)
         cols_stacked = jnp.concatenate([jnp.asarray(c) for c in per_band_cols], axis=0)
-        vals_stacked = op.data if k == 1 else op.data.T.reshape(-1)
+        vals_stacked = op.data_2d.T.reshape(-1)
         mask = cols_stacked >= 0
         return jnp.zeros((in_size,), op.dtype).at[
             jnp.where(mask, cols_stacked, 0)].add(jnp.where(mask, vals_stacked, jnp.zeros((), op.dtype)))
