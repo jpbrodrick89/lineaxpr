@@ -117,8 +117,8 @@ Represents `diag(values)`. Emerges from `mul(closure_vec, ConstantDiagonal)`.
 A banded sparse operator covering a contiguous row range
 `[start_row, end_row)` with `k` bands. Each band has its own
 `in_cols` (slice / np.ndarray / jnp.ndarray) and contributes one
-nonzero per row. `values` is `(nrows,)` for k=1 or `(nrows, k)` for
-k>=2; `batch_shape` lifts the operator to
+nonzero per row. `values` has shape `(*batch_shape, nrows, k)` for
+every `k` (including `k == 1`); `batch_shape` lifts the operator to
 `(*batch_shape, out_size, in_size)` matching
 `sparse.BCOO`/`BCSR`. `-1` in `in_cols` is a padding sentinel.
 

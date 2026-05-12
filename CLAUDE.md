@@ -72,7 +72,8 @@ traced data:
   Looping over the tuple is fine — the loop body runs at trace time,
   not in the emitted HLO.
 - **Traced, must NOT loop**: `BEllpack.values` is a single
-  `jnp.ndarray` of shape `(*batch, nrows)` or `(*batch, nrows, k)`.
+  `jnp.ndarray` of shape `(*batch, nrows, k)` (uniform — even `k == 1`
+  carries the trailing axis).
   A Python loop that slices `values[..., b]` for `b in range(k)`
   emits `k` separate HLO scatter/gather/arithmetic ops, each a tiny
   kernel whose launch overhead dominates on modern accelerators.

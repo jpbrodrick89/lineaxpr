@@ -225,22 +225,22 @@ def _be_build_via_scatter(updates, batched_perm, start, K, out_size):
     ep_k = updates.k
     k_out = B * ep_k
     is_traced = not isinstance(batched_perm, np.ndarray)
+    arange_lib = jnp if is_traced else np
 
-    # Normalise data to (B, K, ep_k) uniformly. updates.data is always
-    # (*batch, nrows, ep_k); prepend a size-1 batch axis when unbatched.
-    d2d = updates.data  # (B, K, ep_k) batched or (K, ep_k) unbatched
-    data_b = d2d if updates.n_batch == 1 else d2d[None]
+    # Normalise data to (B, K, ep_k); prepend a size-1 batch axis when
+    # `updates` is unbatched.
+    data_b = updates.data if updates.n_batch == 1 else updates.data[None]
     local_perm = batched_perm - start  # (B, K), values in [0, K)
-    batch_idx_lib = jnp if is_traced else np
-    batch_idx = batch_idx_lib.arange(B)[:, None]
 
-    # Data scatter: out_data_b[b, local_perm[b, k], :] = data_b[b, k, :].
-    out_shape = (B, K, ep_k)
-    out_data_b = (jnp.zeros(out_shape, dtype=updates.data.dtype)
-                  .at[batch_idx, local_perm].set(data_b))
-    # Transpose to (K, B, ep_k) → reshape to (K, k_out). Band order is
-    # (b, k_idx) with b outermost, matching `_be_build_from_order_stack`.
-    new_data = out_data_b.transpose(1, 0, 2).reshape(K, k_out)
+    # Single scatter directly into the final (K, k_out) buffer. Each
+    # source entry `data_b[b, k_src, k_idx]` writes to
+    # `new_data[local_perm[b, k_src], b * ep_k + k_idx]`. `col_idx`
+    # encodes the band-ordering (b outermost, k_idx inside) so the
+    # output bands line up the same way as `_be_build_from_order_stack`.
+    row_idx = local_perm[:, :, None]                       # (B, K, 1)
+    col_idx = arange_lib.arange(k_out).reshape(B, ep_k)    # band indices
+    new_data = (jnp.zeros((K, k_out), dtype=updates.data.dtype)
+                .at[row_idx, col_idx[:, None, :]].set(data_b))
 
     # in_cols: B * ep_k bands. Iterate (b, col) outer-to-inner. Preserve
     # np.ndarray for static perms so downstream BE optimisations that
@@ -350,7 +350,7 @@ def _(updates, *, n, operand, scatter_indices, **params):
             f"detailing your use case."
         )
     dnums = params["dimension_numbers"]
-    primal_axis = operand.ndim - 1
+    primal_axis = operand.ndim - 1 # Change when we support transposed = False
     if dnums.scatter_dims_to_operand_dims != (primal_axis,):
         raise NotImplementedError(
             f"scatter_add on BEllpack must target the operand's primal "
