@@ -95,14 +95,13 @@ def _be_dot_closure_matrix(be: BEllpack, M, c_be: int, c_M: int,
     assert len(letters) == len(aval_shape), "aval rank exceeds letter pool"
     ctr = letters[c_be]
     remaining = letters[:c_be] + letters[c_be + 1:]
-    k_let = "K" if k_old > 1 else ""
+    # be.data is always (*aval, k), so K appears in the einsum unconditionally.
     if M_is_vector:
-        eq = f"{letters}{k_let},{ctr}->{remaining}{k_let}{ctr}"
+        eq = f"{letters}K,{ctr}->{remaining}K{ctr}"
     else:
-        eq = f"{letters}{k_let},{ctr}J->{remaining}J{k_let}{ctr}"
+        eq = f"{letters}K,{ctr}J->{remaining}JK{ctr}"
     new_vals = jnp.einsum(eq, be.data, M_for_einsum)
-    if k_old > 1:
-        new_vals = new_vals.reshape(new_aval + (k_old * A,))
+    new_vals = new_vals.reshape(new_aval + (k_old * A,))
 
     out_be = BEllpack(
         start_row=0, end_row=new_out,
@@ -149,22 +148,13 @@ def _be_outer_product_vector(be: BEllpack, M):
     Sparsity ratio preserved.
     """
     M_free = int(M.shape[0])
-    K = be.k
     # New batch_shape adds old_out as a new batch axis.
     new_batch = be.batch_shape + (be.out_size,)
     new_out = M_free
 
-    # Data: (*old_batch, old_out, [k]) → (*old_batch, old_out, M_free, [k])
-    # Scaled by cl[m].
-    if K == 1:
-        # be.data shape (*old_batch, old_out)
-        # new shape (*new_batch, new_out) = (*old_batch, old_out, M_free)
-        new_data = be.data[..., None] * M
-    else:
-        # be.data shape (*old_batch, old_out, k)
-        # new shape (*new_batch, new_out, k) = (*old_batch, old_out, M_free, k)
-        # Insert M_free axis between old_out and k.
-        new_data = be.data[..., None, :] * M[:, None]
+    # Data: (*old_batch, old_out, k) → (*old_batch, old_out, M_free, k).
+    # Scaled by cl[m]. Insert M_free axis between old_out and k.
+    new_data = be.data[..., None, :] * M[:, None]
 
     # Cols: each band's cols broadcast across the new M_free dim.
     # Shape goes from (*old_batch, old_out) → (*new_batch, new_nrows) =

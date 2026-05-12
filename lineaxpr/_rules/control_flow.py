@@ -173,9 +173,9 @@ def _select_n_rule(invals, traced, n, **params):
                 mask = (pred_arr == t_idx)
             else:
                 pred_slice = pred_arr[..., t_case.start_row:t_case.end_row]
-                mask = (pred_slice == t_idx)
-                if t_case.k >= 2:
-                    mask = mask[..., None]
+                # data is always (*batch, nrows, k); pred broadcasts
+                # against the leading axes, add the k axis explicitly.
+                mask = (pred_slice == t_idx)[..., None]
             new_values = jnp.where(mask, t_case.data,
                                    jnp.zeros((), t_case.dtype))
             return BEllpack(
@@ -213,7 +213,9 @@ def _select_n_rule(invals, traced, n, **params):
                 pred_b = pred_arr
             else:
                 pred_slice = pred_arr[first.start_row:first.end_row]
-                pred_b = pred_slice[:, None] if first.data.ndim > 1 else pred_slice
+                # data is always (*batch, nrows, k); add trailing axis
+                # so pred broadcasts across bands.
+                pred_b = pred_slice[:, None]
             # select_n with bool pred: cases[0] when pred is False, cases[1] when True
             # (matching lax.select_n semantics for 2-case).
             if len(cases) == 2:

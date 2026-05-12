@@ -43,18 +43,13 @@ class BEllpack:
         still 1D (shared cols across batches). `-1` entries are
         sentinels: that slot contributes 0 and is filtered at
         CSR/BCOO conversion.
-      - `values`: a single `jnp.ndarray`. Shape `(*batch_shape, nrows)`
-        when k==1, `(*batch_shape, nrows, k)` when k>=2.
-
-    The **hybrid 1D-for-k=1 / 2D-for-k>=2** layout (tuned 2026-04-20):
-      * k=1 with 1D values avoids the `v[:, None]` axis-insertion
-        `broadcast_in_dim` that XLA would emit for `(n, 1)` values.
-        This is the common case for slice/gather/scaled-Identity walks.
-      * k>=2 with 2D values lets a single `(n, k)` multiply fuse in
-        one XLA kernel instead of k separate per-band kernels. For
-        k=10 this was ~5× faster than tuple-per-band in isolation.
-      * Band-widening from two k=1 Ellpacks stacks to 2D via one
-        `jnp.stack(axis=1)`; from mixed k via `jnp.concatenate`.
+      - `values`: a single `jnp.ndarray` of shape
+        `(*batch_shape, nrows, k)` — the trailing `k` axis is present
+        for every `k`, including `k == 1`. Confirmed empirically
+        (2026-05-12) that the prior hybrid layout's perf concern
+        (a `(n, 1)` broadcast op for k=1 chains) no longer
+        materialises on JAX 0.10.0; uniform 2D storage simplifies
+        every consumer.
 
     Duplicate `(row, col)` entries across bands are allowed; they sum
     at densification (`.at[...].add`) and are left unsummed in BCOO
@@ -193,9 +188,9 @@ class BEllpack:
 
     @property
     def data_2d(self):
-        """data always in (*batch, nrows, k) shape regardless of k."""
-        if self.data.ndim == self.n_batch + 1:  # k==1
-            return self.data[..., None]
+        """Alias for `.data` retained transiently for callers being
+        migrated. Storage is now uniformly `(*batch, nrows, k)`, so
+        `.data` and `.data_2d` are identical."""
         return self.data
 
     @property
@@ -233,16 +228,19 @@ class BEllpack:
             dense = jnp.zeros((self.out_size, self.in_size), self.dtype)
         k = self.k
         if k == 1:
+            # Single-band fast path: avoid the (nrows, 1) cols_nk stack
+            # that the k>=2 path constructs. Data is (nrows, 1) — flatten
+            # to 1D for the single scatter.
             cols_b = self.in_cols[0]
+            data_1d = self.data[..., 0]
             if isinstance(cols_b, np.ndarray) and (cols_b >= 0).all():
                 idx = ((cols_b, rows_1d) if self.transposed
                        else (rows_1d, cols_b))
                 return dense.at[idx].add(
-                    self.data, unique_indices=True, indices_are_sorted=True)
+                    data_1d, unique_indices=True, indices_are_sorted=True)
             mask = cols_b >= 0
             safe_cols = jnp.where(mask, cols_b, 0)
-            safe_vals = jnp.where(mask, self.data,
-                                  jnp.zeros((), self.dtype))
+            safe_vals = jnp.where(mask, data_1d, jnp.zeros((), self.dtype))
             idx = ((safe_cols, rows_1d) if self.transposed
                    else (rows_1d, safe_cols))
             return dense.at[idx].add(
@@ -266,7 +264,7 @@ class BEllpack:
             # (LUKSAN17LS-class).
             cols_flat = cols_nk.reshape(-1)
             rows_flat = rows_nk.reshape(-1)
-            data_flat = self.data.reshape(-1) if k == 1 else self.data.reshape(-1)
+            data_flat = self.data.reshape(-1)
             # Note: data is in (nrows, k) layout — flatten matches
             # cols_nk's flatten (row-major over nrows then k).
             if self.transposed:
@@ -300,6 +298,7 @@ class BEllpack:
         nb_shape = self.batch_shape + (self.nrows,)
         if k == 1:
             cols_b = self.in_cols[0]
+            data_nb = self.data[..., 0]  # (*batch, nrows)
             if isinstance(cols_b, np.ndarray) and cols_b.ndim == 1:
                 cols_nd = np.broadcast_to(cols_b, nb_shape)
             else:
@@ -310,11 +309,10 @@ class BEllpack:
                 else:
                     idx = tuple(batch_idx_arrays) + (row_idx, cols_nd)
                 return out.at[idx].add(
-                    self.data, unique_indices=True, indices_are_sorted=True)
+                    data_nb, unique_indices=True, indices_are_sorted=True)
             mask = cols_nd >= 0
             safe_cols = jnp.where(mask, cols_nd, 0)
-            safe_vals = jnp.where(mask, self.data,
-                                  jnp.zeros((), self.dtype))
+            safe_vals = jnp.where(mask, data_nb, jnp.zeros((), self.dtype))
             if self.transposed:
                 idx = (safe_cols,) + tuple(batch_idx_arrays) + (row_idx,)
             else:
@@ -396,8 +394,7 @@ class BEllpack:
         hi = nrows_old - trim_bottom
         if hi <= lo:
             empty_cols = tuple(np.empty(0, dtype=np.int64) for _ in self.in_cols)
-            empty_shape = (0,) if self.k == 1 else (0, self.k)
-            empty_vals = jnp.empty(empty_shape, self.dtype)
+            empty_vals = jnp.empty((0, self.k), self.dtype)
             return BEllpack(0, 0, empty_cols, empty_vals,
                            new_out_size, self.in_size,
                            batch_shape=self.batch_shape,
@@ -478,10 +475,9 @@ class BEllpack:
         # preserving the compressed row range.
         if permutation[-1] == nb:
             batch_perm = permutation[:-1]
-            if self.k == 1:
-                val_perm = batch_perm + (nb,)
-            else:
-                val_perm = batch_perm + (nb, nb + 1)
+            # data is always (*batch, nrows, k); permute batch axes,
+            # keep (nrows, k) trailing.
+            val_perm = batch_perm + (nb, nb + 1)
             new_values = jnp.transpose(self.data, val_perm)
             new_in_cols = tuple(
                 _transpose_col_batch(c, batch_perm) for c in self.in_cols
@@ -497,14 +493,11 @@ class BEllpack:
         out_size = self.out_size
         pad_before = self.start_row
         pad_after = out_size - self.end_row
-        if self.k == 1:
-            val_pad = [(0, 0)] * nb + [(pad_before, pad_after)]
-            values_full = jnp.pad(self.data, val_pad)
-            new_values = jnp.transpose(values_full, permutation)
-        else:
-            val_pad = [(0, 0)] * nb + [(pad_before, pad_after), (0, 0)]
-            values_full = jnp.pad(self.data, val_pad)
-            new_values = jnp.transpose(values_full, permutation + (nb + 1,))
+        # data is always (*batch, nrows, k); pad nrows axis, transpose
+        # over the structural axes plus the trailing k axis.
+        val_pad = [(0, 0)] * nb + [(pad_before, pad_after), (0, 0)]
+        values_full = jnp.pad(self.data, val_pad)
+        new_values = jnp.transpose(values_full, permutation + (nb + 1,))
 
         new_in_cols = tuple(
             _transpose_col_full(c, self.batch_shape, self.start_row,
@@ -563,42 +556,32 @@ def _transpose_col_full(col, batch_shape, start_row, end_row, out_size,
 
 
 def _normalize_data(data, k: int, batch_shape=(), nrows=None):
-    """Coerce a user-supplied `data` into the canonical hybrid layout.
+    """Coerce a user-supplied `data` into the canonical 2D layout
+    `(*batch_shape, nrows, k)`. The trailing `k` axis is always
+    present, even when `k == 1`.
 
     Accepts:
-      - 1D `jnp.ndarray` (only when k==1 and batch_shape==()).
-      - 2D `jnp.ndarray` of shape `(nrows, k)` (only when k>=2 and
-        batch_shape==()).
-      - 2D `jnp.ndarray` of shape `(nrows, 1)` when k==1 — squeezed
-        to 1D for storage (transition support: rules being migrated
-        to always-2D output produce this form).
-      - Tuple of k 1D arrays (stacks axis=1 if k>=2, unwraps if k==1).
-      - For `batch_shape=(*B,)`: `(*B, nrows)` array when k==1,
-        `(*B, nrows, k)` when k>=2, or a tuple of k `(*B, nrows)` arrays.
-        Also accepts `(*B, nrows, 1)` for k==1 (squeezed).
+      - `jnp.ndarray` of shape `(*batch, nrows, k)`.
+      - 1D `(nrows,)` for unbatched k=1 — auto-expanded to `(nrows, 1)`.
+      - `(*batch, nrows)` for batched k=1 — auto-expanded with a
+        trailing 1.
+      - Tuple of k 1D-along-nrows arrays — stacked on the last axis.
     """
     n_batch = len(batch_shape)
     if isinstance(data, tuple):
-        if k == 1:
-            assert len(data) == 1, f"k=1 but got {len(data)} bands"
-            return jnp.asarray(data[0])
         assert len(data) == k, f"k={k} but got {len(data)} bands"
         # Each band has shape (*batch_shape, nrows) → stack on last axis.
-        return jnp.stack(list(data), axis=-1)
+        return jnp.stack([jnp.asarray(d) for d in data], axis=-1)
     arr = jnp.asarray(data)
-    if k == 1:
-        # Permissive: accept 2D `(*batch, nrows, 1)` and squeeze.
-        if arr.ndim == n_batch + 2 and arr.shape[-1] == 1:
-            arr = arr[..., 0]
-        assert arr.ndim == n_batch + 1, (
-            f"k=1 with batch_shape={batch_shape} needs ndim={n_batch+1} "
-            f"(or {n_batch+2} with trailing 1) data, got shape {arr.shape}"
-        )
-    else:
-        assert arr.ndim == n_batch + 2 and arr.shape[-1] == k, (
-            f"k={k} with batch_shape={batch_shape} needs "
-            f"(*batch, nrows, k) data, got shape {arr.shape}"
-        )
+    # Auto-expand the legacy 1D-for-k=1 form so existing test fixtures
+    # and rule outputs that still produce un-axis-extended data keep
+    # working without ceremony.
+    if k == 1 and arr.ndim == n_batch + 1:
+        arr = arr[..., None]
+    assert arr.ndim == n_batch + 2 and arr.shape[-1] == k, (
+        f"k={k} with batch_shape={batch_shape} needs "
+        f"(*batch, nrows, k) data, got shape {arr.shape}"
+    )
     return arr
 
 
@@ -775,20 +758,21 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
         return (np.stack if isinstance(rows, np.ndarray)
                 else jnp.stack)([rows, cols], axis=axis)
 
-    # k=1 fast path — single band, values already 1D.
+    # k=1 fast path — single band; flatten the trailing 1 from data.
     if k == 1:
         cols_b = e.in_cols[0]
+        data_1d = e.data[..., 0]
         if isinstance(cols_b, np.ndarray):
             if (cols_b >= 0).all():
                 indices = _stack(rows_1d, cols_b, axis=1)
                 # pyrefly: ignore [bad-argument-type]
-                return sparse.BCOO((e.data, indices), shape=e.shape,
+                return sparse.BCOO((data_1d, indices), shape=e.shape,
                                    indices_sorted=not e.transposed,
                                    unique_indices=True)
             keep = np.nonzero(cols_b >= 0)[0]
             indices = _stack(rows_1d[keep], cols_b[keep], axis=1)
             # pyrefly: ignore [bad-argument-type]
-            return sparse.BCOO((jnp.take(e.data, keep), indices),
+            return sparse.BCOO((jnp.take(data_1d, keep), indices),
                                shape=e.shape,
                                indices_sorted=not e.transposed,
                                unique_indices=True)
@@ -796,7 +780,7 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
         cols_j = jnp.asarray(cols_b)
         mask = cols_j >= 0
         cols_safe = jnp.where(mask, cols_j, 0)
-        vals_safe = jnp.where(mask, e.data, jnp.zeros((), e.dtype))
+        vals_safe = jnp.where(mask, data_1d, jnp.zeros((), e.dtype))
         indices = _stack(jnp.asarray(rows_1d), cols_safe, axis=1)
         # pyrefly: ignore [bad-argument-type]
         return sparse.BCOO((vals_safe, indices), shape=e.shape,
@@ -934,13 +918,11 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
             indices_nd = np.stack(stacks, axis=-1)  # (*B, nrows*k, 2+nb)
             nse_total = int(np.prod(B)) * nrows_T * k
             indices = indices_nd.reshape(nse_total, 2 + nb)
-            # Values band-major to match cols.
-            if k == 1:
-                vals_bb = e.data
-            else:
-                vals_bb = jnp.moveaxis(e.data, -1, nb).reshape(
-                    B + (nrows_T * k,)
-                )
+            # Values band-major to match cols (data is (*B, nrows, k)
+            # uniformly; move k after batch and flatten with nrows).
+            vals_bb = jnp.moveaxis(e.data, -1, nb).reshape(
+                B + (nrows_T * k,)
+            )
             safe_vals = jnp.where(
                 sentinel_mask, jnp.zeros((), e.dtype), vals_bb,
             ).reshape(nse_total)
@@ -996,13 +978,10 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
             # can't drop uniformly.
             safe_cols = np.where(sentinel_mask, 0, cols_bb)
             # Values in band-major order to match `cols_bb`.
-            if k == 1:
-                vals_bb = e.data
-            else:
-                nb = len(B)
-                vals_bb = jnp.moveaxis(e.data, -1, nb).reshape(
-                    B + (nrows * k,)
-                )
+            nb = len(B)
+            vals_bb = jnp.moveaxis(e.data, -1, nb).reshape(
+                B + (nrows * k,)
+            )
             safe_vals = jnp.where(
                 sentinel_mask, jnp.zeros((), e.dtype), vals_bb,
             )
@@ -1026,13 +1005,10 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
         # stay in `cols_pruned` as `-1`; mask them to `(col=0, value=0)`.
         residual_mask = cols_pruned < 0
         safe_cols_pruned = np.where(residual_mask, 0, cols_pruned)
-        if k == 1:
-            vals_bb = e.data
-        else:
-            nb = len(B)
-            vals_bb = jnp.moveaxis(e.data, -1, nb).reshape(
-                B + (nrows * k,)
-            )
+        nb = len(B)
+        vals_bb = jnp.moveaxis(e.data, -1, nb).reshape(
+            B + (nrows * k,)
+        )
         vals_pruned = jnp.take_along_axis(
             vals_bb, jnp.asarray(keep), axis=-1,
         )
@@ -1062,29 +1038,20 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
             return jnp.broadcast_to(col, B + (nrows,))
         return col
 
-    if k == 1:
-        cols = resolve_to_batch(per_band[0])
-        mask = cols >= 0
-        safe_cols = jnp.where(mask, cols, 0)
-        safe_vals = jnp.where(mask, e.data, jnp.zeros((), e.dtype))
-        rows_per_batch = jnp.asarray(rows_broad)
-        indices = jnp.stack([rows_per_batch, safe_cols], axis=-1)
-        data = safe_vals
-    else:
-        per_band_bcast = [resolve_to_batch(c) for c in per_band]
-        cols_stacked = jnp.stack(per_band_bcast, axis=-1)
-        rows_stacked = jnp.broadcast_to(
-            jnp.asarray(rows_broad)[..., None], cols_stacked.shape
-        )
-        mask = cols_stacked >= 0
-        safe_cols = jnp.where(mask, cols_stacked, 0)
-        safe_vals = jnp.where(mask, e.data, jnp.zeros((), e.dtype))
-        indices = jnp.stack(
-            [rows_stacked.reshape(B + (nse,)),
-             safe_cols.reshape(B + (nse,))],
-            axis=-1,
-        )
-        data = safe_vals.reshape(B + (nse,))
+    per_band_bcast = [resolve_to_batch(c) for c in per_band]
+    cols_stacked = jnp.stack(per_band_bcast, axis=-1)
+    rows_stacked = jnp.broadcast_to(
+        jnp.asarray(rows_broad)[..., None], cols_stacked.shape
+    )
+    mask = cols_stacked >= 0
+    safe_cols = jnp.where(mask, cols_stacked, 0)
+    safe_vals = jnp.where(mask, e.data, jnp.zeros((), e.dtype))
+    indices = jnp.stack(
+        [rows_stacked.reshape(B + (nse,)),
+         safe_cols.reshape(B + (nse,))],
+        axis=-1,
+    )
+    data = safe_vals.reshape(B + (nse,))
 
     return sparse.BCOO(
         (data, indices),
@@ -1301,10 +1268,7 @@ def _(op, *, n, **params):
             and op.start_row == 0 and op.end_row == 1
             and dimensions == (op.n_batch + 1,)):
         B = int(np.prod(op.batch_shape))
-        if op.k == 1:
-            new_values = op.data.reshape(B)
-        else:
-            new_values = op.data.reshape(B, op.k)
+        new_values = op.data.reshape(B, op.k)
         new_in_cols: list[ColArr] = []
         ok = True
         for c in op.in_cols:
@@ -1335,10 +1299,7 @@ def _(op, *, n, **params):
             and op.start_row == 0 and op.end_row == 1
             and dimensions == (op.n_batch,)):
         B = int(np.prod(op.batch_shape))
-        if op.k == 1:
-            new_values = op.data.reshape(B)
-        else:
-            new_values = op.data.reshape(B, op.k)
+        new_values = op.data.reshape(B, op.k)
         new_in_cols: list[ColArr] = []
         ok = True
         for c in op.in_cols:

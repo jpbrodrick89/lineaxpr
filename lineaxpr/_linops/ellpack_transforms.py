@@ -822,10 +822,7 @@ def _(op, *, n, **params):
                             c, op.batch_shape + (op.nrows,))
                         # pyrefly: ignore [bad-argument-type]
                         new_in_cols.append(c_full[:, r])
-            if K == 1:
-                new_values = op.data
-            else:
-                new_values = op.data.reshape(B, O * K)
+            new_values = op.data.reshape(B, O * K)
 
             def _col_key(c):
                 if isinstance(c, np.ndarray):
