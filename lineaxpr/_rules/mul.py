@@ -97,10 +97,7 @@ def _mul_rule(invals, traced, n, **params):
             max(s, t) for s, t in zip(scale.shape[:-1], traced_var_shape[:-1])
         )
         scale_arr = jnp.asarray(scale)
-        if traced_op.k == 1:
-            new_values = scale_arr * traced_op.data
-        else:
-            new_values = scale_arr[..., None] * traced_op.data
+        new_values = scale_arr[..., None] * traced_op.data_2d
         new_in_cols: list[ColArr] = []
         can_emit = True
         for c in traced_op.in_cols:
@@ -154,13 +151,8 @@ def _mul_rule(invals, traced, n, **params):
             and int(scale.shape[-1]) >= 1):
         new_out = int(scale.shape[-1])
         scale_arr = jnp.asarray(scale)
-        if traced_op.k == 1:
-            # traced values (*batch, 1). scale (*batch, new_out).
-            # Result (*batch, new_out).
-            new_values = scale_arr * traced_op.data
-        else:
-            # traced values (*batch, 1, k). Insert new_out axis then mul.
-            new_values = scale_arr[..., None] * traced_op.data
+        # traced values_2d (*batch, 1, k). Insert new_out axis on scale and mul.
+        new_values = scale_arr[..., None] * traced_op.data_2d
         new_in_cols: list[ColArr] = []
         can_emit2 = True
         for c in traced_op.in_cols:
@@ -207,14 +199,10 @@ def _mul_rule(invals, traced, n, **params):
             safe = np.maximum(c, 0)
             gathered.append(scale_arr[safe])
             masks.append(jnp.asarray(c >= 0))
-        if traced_op.k == 1:
-            mul_factor = jnp.where(masks[0], gathered[0], 0.0)
-            new_data = traced_op.data * mul_factor
-        else:
-            stacked = jnp.stack(gathered, axis=-1)
-            mask_stack = jnp.stack(masks, axis=-1)
-            mul_factor = jnp.where(mask_stack, stacked, 0.0)
-            new_data = traced_op.data * mul_factor
+        stacked = jnp.stack(gathered, axis=-1)
+        mask_stack = jnp.stack(masks, axis=-1)
+        mul_factor = jnp.where(mask_stack, stacked, 0.0)
+        new_data = traced_op.data_2d * mul_factor
         return BEllpack(
             start_row=traced_op.start_row, end_row=traced_op.end_row,
             in_cols=traced_op.in_cols, data=new_data,
