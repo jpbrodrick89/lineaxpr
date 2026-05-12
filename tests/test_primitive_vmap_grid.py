@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import lax
+from jax.experimental import sparse
 
 from lineaxpr import Identity, sparsify
 from lineaxpr._linops.ellpack import BEllpack
@@ -95,17 +96,68 @@ def _make_seed(seed_kind: str, n: int, dtype):
     raise ValueError(f"unknown seed_kind: {seed_kind}")
 
 
+def _seed_variants(seed_linop, seed_kind, n, dtype):
+    """Yield `(variant_name, seed)` pairs that represent the *same*
+    logical matrix in different LinOp forms. `sparsify(lin_fn)` applied
+    to each should produce equivalent outputs.
+
+    Invariants tested:
+    - Any seed: native form vs `seed.to_bcoo()`.
+    - Identity seed only: also Diagonal(ones) and BE_T-with-identity-pattern
+      (alternative structural reps of the identity matrix)."""
+    from lineaxpr._linops.diagonal import Diagonal
+    yield "native", seed_linop
+    yield "bcoo", seed_linop.to_bcoo()
+    if seed_kind == "Identity":
+        yield "Diagonal", Diagonal(jnp.ones(n, dtype=dtype))
+        # BE representation of identity. T=False matches the test grid's
+        # `vmap(in_axes ∈ {-1, 1})` convention (V at axis -1). For
+        # symmetric matrices like identity, T=True and T=False encode the
+        # same dense matrix, but the V-axis convention must match what
+        # downstream rules expect.
+        cols = np.arange(n, dtype=np.int64)
+        data = jnp.ones(n, dtype=dtype)
+        yield "BE_F", BEllpack(
+            start_row=0, end_row=n, in_cols=(cols,), data=data,
+            out_size=n, in_size=n, transposed=False)
+
+
 def _check(prim_name, partial_prim, y, seed_kind, in_ax, out_ax):
     n = y.size
     seed_linop, seed_dense = _make_seed(seed_kind, n, y.dtype)
     lin_fn = jax.linearize(partial_prim, y)[1]
     vmapped = jax.vmap(lin_fn, in_axes=in_ax, out_axes=out_ax)
     ref = np.asarray(vmapped(jnp.asarray(seed_dense)))
-    got = _densify(sparsify(vmapped)(seed_linop))
-    np.testing.assert_allclose(
-        got, ref, atol=1e-10, rtol=1e-10,
-        err_msg=f"{prim_name} seed={seed_kind} (in={in_ax}, out={out_ax})",
-    )
+
+    # Run sparsify on each equivalent seed representation and check:
+    #   1. dense output matches the dense vmap reference.
+    #   2. cross-variant format/nse equality where the variants
+    #      produced the same output type.
+    variant_outs: dict[str, object] = {}
+    for variant_name, variant_seed in _seed_variants(
+            seed_linop, seed_kind, n, y.dtype):
+        out = sparsify(vmapped)(variant_seed)
+        variant_outs[variant_name] = out
+        np.testing.assert_allclose(
+            _densify(out), ref, atol=1e-10, rtol=1e-10,
+            err_msg=(f"{prim_name} seed={seed_kind} variant={variant_name} "
+                     f"(in={in_ax}, out={out_ax})"),
+        )
+
+    items = list(variant_outs.items())
+    for i, (n1, o1) in enumerate(items):
+        for n2, o2 in items[i + 1:]:
+            if type(o1) is not type(o2):
+                continue
+            ctx = (f"{prim_name} seed={seed_kind} (in={in_ax}, out={out_ax}): "
+                   f"{n1} vs {n2}")
+            if isinstance(o1, sparse.BCOO):
+                assert o1.nse == o2.nse, (
+                    f"{ctx} BCOO nse {o1.nse} vs {o2.nse}")
+            elif isinstance(o1, BEllpack):
+                assert (o1.out_size, o1.in_size, o1.k, o1.transposed) == (
+                    o2.out_size, o2.in_size, o2.k, o2.transposed), (
+                    f"{ctx} BE shape/k/transposed mismatch")
 
 
 # ---------------------------------------------------------------------------
