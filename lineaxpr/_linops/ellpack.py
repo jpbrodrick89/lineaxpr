@@ -569,9 +569,13 @@ def _normalize_data(data, k: int, batch_shape=(), nrows=None):
       - 1D `jnp.ndarray` (only when k==1 and batch_shape==()).
       - 2D `jnp.ndarray` of shape `(nrows, k)` (only when k>=2 and
         batch_shape==()).
+      - 2D `jnp.ndarray` of shape `(nrows, 1)` when k==1 — squeezed
+        to 1D for storage (transition support: rules being migrated
+        to always-2D output produce this form).
       - Tuple of k 1D arrays (stacks axis=1 if k>=2, unwraps if k==1).
       - For `batch_shape=(*B,)`: `(*B, nrows)` array when k==1,
         `(*B, nrows, k)` when k>=2, or a tuple of k `(*B, nrows)` arrays.
+        Also accepts `(*B, nrows, 1)` for k==1 (squeezed).
     """
     n_batch = len(batch_shape)
     if isinstance(data, tuple):
@@ -583,9 +587,12 @@ def _normalize_data(data, k: int, batch_shape=(), nrows=None):
         return jnp.stack(list(data), axis=-1)
     arr = jnp.asarray(data)
     if k == 1:
+        # Permissive: accept 2D `(*batch, nrows, 1)` and squeeze.
+        if arr.ndim == n_batch + 2 and arr.shape[-1] == 1:
+            arr = arr[..., 0]
         assert arr.ndim == n_batch + 1, (
-            f"k=1 with batch_shape={batch_shape} needs ndim={n_batch+1} data, "
-            f"got shape {arr.shape}"
+            f"k=1 with batch_shape={batch_shape} needs ndim={n_batch+1} "
+            f"(or {n_batch+2} with trailing 1) data, got shape {arr.shape}"
         )
     else:
         assert arr.ndim == n_batch + 2 and arr.shape[-1] == k, (
