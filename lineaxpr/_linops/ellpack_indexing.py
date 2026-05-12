@@ -45,11 +45,8 @@ def _(op, *, n, start_indices, **params):
                 if not idx_static and isinstance(c_full, np.ndarray):
                     c_full = jnp.asarray(c_full)
                 new_in_cols.append(c_full[row_flat, col_flat].reshape(leading))
-            vals = op.data[row_flat, col_flat]
-            if op.k == 1:
-                vals = vals.reshape(leading)
-            else:
-                vals = vals.reshape(leading + (op.k,))
+            vals = op.data_2d[row_flat, col_flat]
+            vals = vals.reshape(leading + (op.k,))
             return BEllpack(
                 start_row=0, end_row=new_out,
                 in_cols=tuple(new_in_cols), data=vals,
@@ -126,21 +123,15 @@ def _(op, *, n, start_indices, **params):
                 gathered = jnp.asarray(cr)[local_clipped].reshape(
                     batch_shape + (N,))
             new_in_cols.append(gathered)
-        if op.k == 1:
-            vals = op.data[local_clipped].reshape(batch_shape + (N,))
-        else:
-            vals = op.data[local_clipped].reshape(batch_shape + (N, op.k))
+        vals = op.data_2d[local_clipped].reshape(batch_shape + (N, op.k))
         if mask is not None:
             mask_r = mask.reshape(batch_shape + (N,))
-            if op.k == 1:
-                vals = jnp.where(mask_r, vals, 0)
-            else:
-                vals = jnp.where(mask_r[..., None], vals, 0)
+            vals = jnp.where(mask_r[..., None], vals, 0)
         if point_gather_kept:
             return BEllpack(
                 start_row=0, end_row=1,
                 in_cols=tuple(c[..., None] for c in new_in_cols),
-                data=vals[..., None] if op.k == 1 else vals[..., None, :],
+                data=vals[..., None, :],
                 out_size=1, in_size=op.in_size,
                 batch_shape=batch_shape + (N,),
             )
@@ -235,26 +226,21 @@ def _be_build_via_scatter(updates, batched_perm, start, K, out_size):
     k_out = B * ep_k
     is_traced = not isinstance(batched_perm, np.ndarray)
 
-    # Normalise data to (B, K[, ep_k]). updates.out_size == K by
-    # construction of `batched_perm` (one perm position per source row).
-    data_b = updates.data if updates.n_batch == 1 else updates.data[None]
+    # Normalise data to (B, K, ep_k) uniformly via data_2d (which adds
+    # a trailing 1 axis for k=1).
+    d2d = updates.data_2d  # (B, K, ep_k) batched or (K, ep_k) unbatched
+    data_b = d2d if updates.n_batch == 1 else d2d[None]
     local_perm = batched_perm - start  # (B, K), values in [0, K)
     batch_idx_lib = jnp if is_traced else np
     batch_idx = batch_idx_lib.arange(B)[:, None]
 
-    # Data scatter: out_data_b[b, local_perm[b, k], ...] = data_b[b, k, ...].
-    # updates.data is always a tracer/jax under linearize, so use jnp.
-    out_shape = (B, K) + ((ep_k,) if ep_k > 1 else ())
+    # Data scatter: out_data_b[b, local_perm[b, k], :] = data_b[b, k, :].
+    out_shape = (B, K, ep_k)
     out_data_b = (jnp.zeros(out_shape, dtype=updates.data.dtype)
                   .at[batch_idx, local_perm].set(data_b))
-    # Transpose to (K, B[, ep_k]) → reshape to (K, k_out). Band order
-    # is (b, k_idx) with b outermost, matching `_be_build_from_order_stack`.
-    perm = (1, 0) if ep_k == 1 else (1, 0, 2)
-    new_data = out_data_b.transpose(*perm)
-    if ep_k > 1:
-        new_data = new_data.reshape(K, k_out)
-    if k_out == 1:
-        new_data = new_data.reshape(K)
+    # Transpose to (K, B, ep_k) → reshape to (K, k_out). Band order is
+    # (b, k_idx) with b outermost, matching `_be_build_from_order_stack`.
+    new_data = out_data_b.transpose(1, 0, 2).reshape(K, k_out)
 
     # in_cols: B * ep_k bands. Iterate (b, col) outer-to-inner. Preserve
     # np.ndarray for static perms so downstream BE optimisations that
@@ -299,17 +285,14 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     ep_k = updates.k
     k_out = B * dup * ep_k
 
-    # Normalise data to (B, nrows[, ep_k]). n_batch=0 prepends a size-1
-    # batch axis; n_batch=1 passes through unchanged.
-    data_b = updates.data if updates.n_batch == 1 else updates.data[None]
+    # Normalise data to (B, nrows, ep_k) via data_2d.
+    d2d = updates.data_2d
+    data_b = d2d if updates.n_batch == 1 else d2d[None]
 
     # Data: one fancy-gather → transpose+flatten band dims.
     batch_idx = jnp.arange(B)[:, None, None]
-    gathered = data_b[batch_idx, order_stack]  # (B, K, dup[, ep_k])
-    perm = (1, 0, 2) if ep_k == 1 else (1, 0, 2, 3)
-    new_data = gathered.transpose(*perm).reshape(K, k_out)
-    if k_out == 1:
-        new_data = new_data.reshape(K)
+    gathered = data_b[batch_idx, order_stack]  # (B, K, dup, ep_k)
+    new_data = gathered.transpose(1, 0, 2, 3).reshape(K, k_out)
 
     # in_cols: iterate (b, d, k_idx) matching the data flatten order.
     # Shared 1D cols (no batch axis) index directly by src; batched
