@@ -332,16 +332,17 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
 
 
 # Vmap-shifted dnums forms the BE scatter_add handler recognises.
-# (uw, iw, sd) → `kept_single`. Both forms place V at axis 0 of the
-# dense view of `updates` (T=True). Unbatched forms (no V in dnums)
-# never arise from `lineaxpr.materialize` (which always vmaps) and
-# are rejected by the table.
+# (uw, iw) → `kept_single`. The `sd` (scatter_dims_to_operand_dims)
+# component is asserted separately to equal the operand's primal axis
+# (= `operand.ndim - 1`) — V is at axis 0 (T=True) and the scatter
+# always targets the trailing primal axis. Unbatched forms (no V in
+# dnums) never arise from `lineaxpr.materialize` (which always vmaps).
 _BE_SCATTER_FORMS = {
     # scatter_scalar: one scalar per scatter index.
-    ((0,),   (1,),    (1,)):    False,
+    ((0,),   (1,)):    False,
     # kept-window single-shot: one start index + a kept window of size
     # K. We synthesise `start + arange(K)` as the output range.
-    ((0, 1), (),      (1,)):    True,
+    ((0, 1), ()):      True,
 }
 
 _GH_ISSUES = "https://github.com/jpbrodrick89/lineaxpr/issues"
@@ -365,22 +366,28 @@ def _(updates, *, n, operand, scatter_indices, **params):
             f"detailing your use case."
         )
     dnums = params["dimension_numbers"]
-    form = (dnums.update_window_dims,
-            dnums.inserted_window_dims,
-            dnums.scatter_dims_to_operand_dims)
+    primal_axis = operand.ndim - 1
+    if dnums.scatter_dims_to_operand_dims != (primal_axis,):
+        raise NotImplementedError(
+            f"scatter_add on BEllpack must target the operand's primal "
+            f"axis (axis {primal_axis} of the V-batched operand of shape "
+            f"{operand.shape}); got "
+            f"sd={dnums.scatter_dims_to_operand_dims}. "
+            f"If you require this, please raise a github issue at {_GH_ISSUES} "
+            f"detailing your use case."
+        )
+    form = (dnums.update_window_dims, dnums.inserted_window_dims)
     if form not in _BE_SCATTER_FORMS:
         raise NotImplementedError(
-            f"scatter_add on BEllpack: unsupported dimension numbers "
-            f"{dnums}. Supported forms (post-vmap): "
-            f"scatter_scalar (uw=(0,), iw=(1,), sd=(1,)) and kept-window "
-            f"single-shot (uw=(0,1), iw=(), sd=(1,)). "
+            f"scatter_add on BEllpack: unsupported (uw, iw) = {form}. "
+            f"Supported forms (post-vmap): scatter_scalar (uw=(0,), iw=(1,)) "
+            f"and kept-window single-shot (uw=(0,1), iw=()). "
             f"If you require this, please raise a github issue at {_GH_ISSUES} "
             f"detailing your use case."
         )
     kept_single = _BE_SCATTER_FORMS[form]
 
-    # `out_size` is the size of operand's scatter target axis.
-    out_size = operand.shape[form[2][0]]  # form[2] is `sd`
+    out_size = operand.shape[primal_axis]
 
     # Materialise concrete indices to np.ndarray so the structural
     # path's np ops (unique, bincount, argsort) work uniformly.

@@ -333,18 +333,29 @@ def _(updates: sparse.BCOO, *, n, operand, scatter_indices, **params):
     T=True. Output BCOO also has V at axis 0, shape `(in_size, out_size)`.
     Mirrors the form table accepted by the BEllpack handler."""
     dnums = params["dimension_numbers"]
-    form = (dnums.update_window_dims,
-            dnums.inserted_window_dims,
-            dnums.scatter_dims_to_operand_dims)
-    if form not in {((0,), (1,), (1,)), ((0, 1), (), (1,))}:
+    primal_axis = operand.ndim - 1
+    if dnums.scatter_dims_to_operand_dims != (primal_axis,):
         raise NotImplementedError(
-            f"scatter_add of a BCOO with dimension numbers {dnums} is not "
-            f"supported. If you require this, please raise a github issue at "
+            f"scatter_add of a BCOO must target the operand's primal axis "
+            f"(axis {primal_axis} of the V-batched operand of shape "
+            f"{operand.shape}); got "
+            f"sd={dnums.scatter_dims_to_operand_dims}. "
+            f"If you require this, please raise a github issue at "
             f"https://github.com/jpbrodrick89/lineaxpr/issues detailing your "
             f"use case."
         )
-    kept_single = form == ((0, 1), (), (1,))
-    out_size = operand.shape[1]
+    form = (dnums.update_window_dims, dnums.inserted_window_dims)
+    if form not in {((0,), (1,)), ((0, 1), ())}:
+        raise NotImplementedError(
+            f"scatter_add of a BCOO: unsupported (uw, iw) = {form}. "
+            f"Supported forms (post-vmap): scatter_scalar (uw=(0,), iw=(1,)) "
+            f"and kept-window single-shot (uw=(0,1), iw=()). "
+            f"If you require this, please raise a github issue at "
+            f"https://github.com/jpbrodrick89/lineaxpr/issues detailing your "
+            f"use case."
+        )
+    kept_single = form == ((0, 1), ())
+    out_size = operand.shape[primal_axis]
     # Synthesise per-slice output positions: scatter_scalar gathers
     # from scatter_indices; kept-window single-shot is `start + arange(K)`.
     if kept_single:
