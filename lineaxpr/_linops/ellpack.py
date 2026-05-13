@@ -797,6 +797,17 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
     #     known case needing loop; SPARSINE k=6 and up want vec.
     _BE_TO_BCOO_LOOP_K_THRESHOLD = 3
     per_band_cols = list(e.in_cols)
+    # Concrete jax.Arrays (ECF-folded constants) → np.ndarray at trace
+    # time so the static-cols fast path can handle them. Only Tracers
+    # remain traced. Saves the per-band `jnp.where` sentinel mask when
+    # all cols can be resolved statically.
+    per_band_cols = [
+        np.asarray(c) if (not isinstance(c, np.ndarray)
+                          and not isinstance(c, jax.core.Tracer)
+                          and hasattr(c, "__array__"))
+        else c
+        for c in per_band_cols
+    ]
     any_traced_cols = any(not isinstance(c, np.ndarray) for c in per_band_cols)
     if not any_traced_cols:
         # Static cols: always vectorize (any K, any nrows).
