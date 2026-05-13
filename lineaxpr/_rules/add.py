@@ -301,19 +301,27 @@ def _add_be_dedup(vals, first, n):
         # n_d != len(dups2): a dup group appears multiple times in one
         # operand; fall through to per-band accumulation loop.
 
-    # N-operand (or n_d mismatch) fallback: per-band accumulation.
-    group_values: list = [None] * new_k  # type: ignore[assignment]
-    band_idx = 0
+    # N-operand (or n_d mismatch) fallback: per-band accumulation via
+    # `jnp.split` + `jnp.concatenate`. Each band retains its trailing
+    # 1-wide dim, so we accumulate (..., 1) tensors and concat at the
+    # end — no `squeeze`/`broadcast_in_dim` cycle from slice+stack.
+    # On NCXU2-class benches this halves the post-walk jaxpr eqn count
+    # (115 → 66) and is performance-equivalent within noise.
+    all_parts: list = []
     for v in vals:
-        for b in range(v.k):
-            vals_b = v.data[..., b]
-            g = int(inverse[band_idx])
-            if group_values[g] is None:
-                group_values[g] = vals_b
-            else:
-                group_values[g] = group_values[g] + vals_b
-            band_idx += 1
-    new_values = jnp.stack(group_values, axis=-1)
+        if v.k == 1:
+            all_parts.append(v.data)
+        else:
+            all_parts.extend(jnp.split(v.data, v.k, axis=-1))
+    group_values: list = [None] * new_k  # type: ignore[assignment]
+    for i, part in enumerate(all_parts):
+        g = int(inverse[i])
+        if group_values[g] is None:
+            group_values[g] = part
+        else:
+            group_values[g] = group_values[g] + part
+    new_values = (jnp.concatenate(group_values, axis=-1)
+                  if len(group_values) > 1 else group_values[0])
     return _densify_if_wider_than_dense(BEllpack(
         first.start_row, first.end_row,
         tuple(group_cols), new_values,
