@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+import jax
 import jax.numpy as jnp
 
 from .._linops import (
@@ -27,6 +28,30 @@ def _mul_rule(invals, traced, n, **params):
         scale, traced_op = y, x
     else:
         raise NotImplementedError("mul of two traced operands — not linear")
+
+    # Algebraic simplification: `mul(x, all_ones_constant) → x`. Only
+    # fires when broadcasting the scale into traced_op's shape does NOT
+    # expand traced_op (else we'd return the wrong shape). JAX's
+    # reverse-mode AD seeds a scalar cotangent of `1.0` and `reduce_sum`'s
+    # transpose broadcasts to (n,) all-ones; the chain rule then
+    # propagates `mul(intermediate, broadcast(1.0))` ops that JAX doesn't
+    # simplify on its own.
+    if hasattr(scale, "shape") and scale.size > 0 and hasattr(traced_op, "shape"):
+        try:
+            if isinstance(scale, np.ndarray):
+                scale_np = scale
+            elif not isinstance(scale, jax.core.Tracer):
+                scale_np = np.asarray(scale)
+            else:
+                scale_np = None
+            if scale_np is not None and bool(np.all(scale_np == 1.0)):
+                # Safe only if mul's broadcast doesn't expand traced_op.
+                out_shape = np.broadcast_shapes(
+                    tuple(scale_np.shape), tuple(traced_op.shape))
+                if out_shape == tuple(traced_op.shape):
+                    return traced_op
+        except Exception:
+            pass
 
     # Primal axes (= traced_op shape minus V). For transposed=True
     # BE, V is at axis 0 → primal = shape[1:]; for transposed=False
