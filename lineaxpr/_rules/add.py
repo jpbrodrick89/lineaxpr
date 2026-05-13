@@ -60,15 +60,30 @@ BELLPACK_DEDUP_VECTORISED_MIN = int(
 # _reduce_sum_rule in materialize.py)
 # ---------------------------------------------------------------------------
 
-def _cols_equal(a, b) -> bool:
-    """Structural equality test for BEllpack ColArr (np.ndarray only).
+_COLS_EQ_CONCRETE = os.environ.get("LINEAXPR_COLS_EQ_CONCRETE", "0") == "1"
 
-    Conservative: returns False for traced jnp arrays (can't compare at
-    trace time). The caller falls back to band concat, which is correct
-    just wider than necessary.
+
+def _cols_equal(a, b) -> bool:
+    """Structural equality test for BEllpack ColArr.
+
+    Default: np.ndarray-only direct compare.
+    Extended (LINEAXPR_COLS_EQ_CONCRETE=1): also compares concrete
+    jax.Array (e.g. ECF-folded constants) via `np.asarray`. Tracers
+    always return False (can't compare at trace time).
     """
     if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
         return a.shape == b.shape and np.array_equal(a, b)
+    if _COLS_EQ_CONCRETE:
+        def _to_np(x):
+            if isinstance(x, np.ndarray):
+                return x
+            if not isinstance(x, jax.core.Tracer):
+                return np.asarray(x)
+            return None
+        na = _to_np(a); nb = _to_np(b)
+        if na is None or nb is None:
+            return False
+        return na.shape == nb.shape and np.array_equal(na, nb)
     return False
 
 
@@ -254,6 +269,232 @@ def _add_be_dedup(vals, first, n):
     new_k = len(group_cols)
     if new_k >= K_total:
         return None  # no dedup possible
+
+    # PERFECT-PERM fast path, env LINEAXPR_PERFECT_PERM=1.
+    # N=2, v1.k==v2.k, same group set → one gather + one add.
+    if os.environ.get("LINEAXPR_PERFECT_PERM", "0") == "1" and len(vals) == 2:
+        v1, v2 = vals
+        inv1 = inverse[:v1.k]; inv2 = inverse[v1.k:]
+        if (v1.k == v2.k
+                and len(set(inv1.tolist())) == v1.k
+                and set(inv1.tolist()) == set(inv2.tolist())):
+            pos1 = {int(g): i for i, g in enumerate(inv1.tolist())}
+            perm = np.empty(v1.k, dtype=np.intp)
+            for j, g in enumerate(inv2.tolist()):
+                perm[pos1[int(g)]] = j
+            v2_reordered = v2.data.at[..., perm].get(unique_indices=True)
+            new_data = v1.data + v2_reordered
+            return _densify_if_wider_than_dense(BEllpack(
+                first.start_row, first.end_row,
+                v1.in_cols, new_data,
+                first.out_size, first.in_size,
+                batch_shape=first.batch_shape,
+            ), n)
+
+    # ─── Experimental variants (env LINEAXPR_VARIANT) ───────────────────
+    _VARIANT = os.environ.get("LINEAXPR_VARIANT", "")
+
+    # (A) per_band-loop using jnp.split rather than slice loop.
+    if _VARIANT == "split_perband":
+        # Split each operand's data into k 1-band pieces via jnp.split.
+        # Accumulate per-group, concat at the end (no stack/broadcast).
+        all_parts: list = []
+        for v in vals:
+            if v.k == 1:
+                all_parts.append(v.data)
+            else:
+                all_parts.extend(jnp.split(v.data, v.k, axis=-1))
+        gv: list = [None] * new_k
+        for i, part in enumerate(all_parts):
+            g = int(inverse[i])
+            gv[g] = part if gv[g] is None else gv[g] + part
+        new_values = jnp.concatenate(gv, axis=-1) if len(gv) > 1 else gv[0]
+        return _densify_if_wider_than_dense(BEllpack(
+            first.start_row, first.end_row,
+            tuple(group_cols), new_values,
+            first.out_size, first.in_size,
+            batch_shape=first.batch_shape,
+        ), n)
+
+    # (B) Boundary split — 4 patterns (n_d≥1 with dups CONTIGUOUS on a
+    # side in both operands). Express as split+add+concat (zero gather).
+    # Patterns: (d1_end+d2_start), (d1_start+d2_end), (d1_start+d2_start),
+    # (d1_end+d2_end). Group alignment: when n_d>1 the dup pairing depends
+    # on inv1/inv2; for safety we only fire when dups are CONTIGUOUS AND
+    # ALIGNED in group order.
+    if _VARIANT in ("boundary_split", "boundary_split4", "boundary_gather") and len(vals) == 2:
+        v1, v2 = vals
+        inv1 = inverse[:v1.k]; inv2 = inverse[v1.k:]
+        dup_set = set(inv1.tolist()) & set(inv2.tolist())
+        dups1 = np.where(np.isin(inv1, list(dup_set)))[0]
+        dups2 = np.where(np.isin(inv2, list(dup_set)))[0]
+        uniq1 = np.where(~np.isin(inv1, list(dup_set)))[0]
+        uniq2 = np.where(~np.isin(inv2, list(dup_set)))[0]
+        n_d = len(dups1)
+
+        def _is_contig(arr):
+            return len(arr) >= 1 and bool(np.all(np.diff(arr) == 1))
+
+        def _at_end(arr, k):
+            return len(arr) >= 1 and int(arr[-1]) == k - 1 and _is_contig(arr)
+
+        def _at_start(arr):
+            return len(arr) >= 1 and int(arr[0]) == 0 and _is_contig(arr)
+
+        groups_aligned = (n_d == len(dups2)
+                          and list(inv1[dups1]) == list(inv2[dups2]))
+
+        c1_end = _at_end(dups1, v1.k)
+        c1_start = _at_start(dups1)
+        c2_end = _at_end(dups2, v2.k)
+        c2_start = _at_start(dups2)
+
+        # 4-pattern dispatch: split positions per pattern.
+        # In each, we want: dup1 + dup2 element-wise, then concat with uniques.
+        # Output order: uniq1 (in_cols order from v1), shared (group_cols order),
+        #               uniq2 (in_cols order from v2). This matches
+        #               group_cols' encounter order.
+        def _build(parts, dup_cols_in_order):
+            new_values = (jnp.concatenate(parts, axis=-1)
+                          if len(parts) > 1 else parts[0])
+            new_group_cols = ([v1.in_cols[i] for i in uniq1]
+                              + dup_cols_in_order
+                              + [v2.in_cols[i] for i in uniq2])
+            return _densify_if_wider_than_dense(BEllpack(
+                first.start_row, first.end_row,
+                tuple(new_group_cols), new_values,
+                first.out_size, first.in_size,
+                batch_shape=first.batch_shape,
+            ), n)
+
+        # Determine dup_cols by aligned-group order (v1's bands).
+        if groups_aligned and n_d >= 1:
+            dup_cols = [v1.in_cols[int(i)] for i in dups1]
+            if c1_end and c2_start:  # (a)
+                uniq1_arr, dup1_arr = jnp.split(v1.data, [v1.k - n_d], axis=-1)
+                dup2_arr, uniq2_arr = jnp.split(v2.data, [n_d], axis=-1)
+                parts = []
+                if uniq1.size: parts.append(uniq1_arr)
+                parts.append(dup1_arr + dup2_arr)
+                if uniq2.size: parts.append(uniq2_arr)
+                return _build(parts, dup_cols)
+            if _VARIANT in ("boundary_split4", "boundary_gather"):
+                if c1_start and c2_end:  # (b) mirrored
+                    dup1_arr, uniq1_arr = jnp.split(v1.data, [n_d], axis=-1)
+                    uniq2_arr, dup2_arr = jnp.split(v2.data, [v2.k - n_d], axis=-1)
+                    parts = []
+                    if uniq1.size: parts.append(uniq1_arr)
+                    parts.append(dup1_arr + dup2_arr)
+                    if uniq2.size: parts.append(uniq2_arr)
+                    return _build(parts, dup_cols)
+                if c1_start and c2_start:  # (c)
+                    dup1_arr, uniq1_arr = jnp.split(v1.data, [n_d], axis=-1)
+                    dup2_arr, uniq2_arr = jnp.split(v2.data, [n_d], axis=-1)
+                    parts = []
+                    if uniq1.size: parts.append(uniq1_arr)
+                    parts.append(dup1_arr + dup2_arr)
+                    if uniq2.size: parts.append(uniq2_arr)
+                    return _build(parts, dup_cols)
+                if c1_end and c2_end:  # (d)
+                    uniq1_arr, dup1_arr = jnp.split(v1.data, [v1.k - n_d], axis=-1)
+                    uniq2_arr, dup2_arr = jnp.split(v2.data, [v2.k - n_d], axis=-1)
+                    parts = []
+                    if uniq1.size: parts.append(uniq1_arr)
+                    parts.append(dup1_arr + dup2_arr)
+                    if uniq2.size: parts.append(uniq2_arr)
+                    return _build(parts, dup_cols)
+            # (boundary_gather extra): if ONE operand has dups contiguous
+            # on a side, gather the other to align, then boundary_split.
+            if _VARIANT == "boundary_gather" and n_d == len(dups2):
+                # Try gather-v2-to-start: keeps v1 untouched at end.
+                if c1_end and not c2_start:
+                    # need dups2 at start, then uniq2: gather order
+                    g_order = np.concatenate([dups2, uniq2]).astype(np.intp)
+                    v2_g = v2.data.take(g_order, axis=-1)
+                    uniq1_arr, dup1_arr = jnp.split(v1.data, [v1.k - n_d], axis=-1)
+                    dup2_arr, uniq2_arr = jnp.split(v2_g, [n_d], axis=-1)
+                    parts = []
+                    if uniq1.size: parts.append(uniq1_arr)
+                    parts.append(dup1_arr + dup2_arr)
+                    if uniq2.size: parts.append(uniq2_arr)
+                    return _build(parts, dup_cols)
+                # gather-v1-to-end keep v2 at start
+                if c2_start and not c1_end:
+                    g_order = np.concatenate([uniq1, dups1]).astype(np.intp)
+                    v1_g = v1.data.take(g_order, axis=-1)
+                    uniq1_arr, dup1_arr = jnp.split(v1_g, [v1.k - n_d], axis=-1)
+                    dup2_arr, uniq2_arr = jnp.split(v2.data, [n_d], axis=-1)
+                    parts = []
+                    if uniq1.size: parts.append(uniq1_arr)
+                    parts.append(dup1_arr + dup2_arr)
+                    if uniq2.size: parts.append(uniq2_arr)
+                    return _build(parts, dup_cols)
+        # otherwise fall through to per_band
+
+    # (C-bin) single_gather (N=2): one concat + one gather (in [dups1,
+    # dups2_aligned, uniq1, uniq2] order) + one elementwise add on the
+    # 2n_d-wide slice + one final concat. The spike version. Distinct
+    # from gather_perband which slices/sums per-group.
+    if _VARIANT == "single_gather" and len(vals) == 2:
+        v1, v2 = vals
+        inv1 = inverse[:v1.k]; inv2 = inverse[v1.k:]
+        dup_set = set(inv1.tolist()) & set(inv2.tolist())
+        dups1 = np.where(np.isin(inv1, list(dup_set)))[0]
+        dups2 = np.where(np.isin(inv2, list(dup_set)))[0]
+        uniq1 = np.where(~np.isin(inv1, list(dup_set)))[0]
+        uniq2 = np.where(~np.isin(inv2, list(dup_set)))[0]
+        n_d = len(dups1)
+        if n_d == len(dups2):
+            dups1_groups = inv1[dups1]
+            g_to_pos = {int(g): i for i, g in enumerate(dups1_groups.tolist())}
+            dups2_aligned = dups2[np.argsort(
+                [g_to_pos[int(inv2[d])] for d in dups2])]
+            all_data = jnp.concatenate([v1.data, v2.data], axis=-1)
+            full_order = np.concatenate([
+                dups1, dups2_aligned + v1.k, uniq1, uniq2 + v1.k])
+            gathered = all_data.take(full_order, axis=-1)
+            summed = gathered[..., :n_d] + gathered[..., n_d:2 * n_d]
+            uniq_part = gathered[..., 2 * n_d:]
+            new_values = jnp.concatenate([summed, uniq_part], axis=-1)
+            new_group_cols = [group_cols[int(gi)] for gi in
+                             np.concatenate([dups1_groups,
+                                             inv1[uniq1], inv2[uniq2]])]
+            return _densify_if_wider_than_dense(BEllpack(
+                first.start_row, first.end_row,
+                tuple(new_group_cols), new_values,
+                first.out_size, first.in_size,
+                batch_shape=first.batch_shape,
+            ), n)
+
+    # (C) gather-optimised per_band: use a single gather to reorder bands
+    # into [groups_ordered] (each group's bands contiguous), then per-group
+    # slice + elementwise sum + concat. Idea: gather is the only "real"
+    # data movement; the rest are views.
+    if _VARIANT == "gather_perband" and len(vals) == 2:
+        v1, v2 = vals
+        band_idx_per_group: list = [[] for _ in range(new_k)]
+        for i, g in enumerate(inverse.tolist()):
+            band_idx_per_group[int(g)].append(i)
+        full_order = np.concatenate(
+            [np.asarray(bs, dtype=np.intp) for bs in band_idx_per_group])
+        all_data = jnp.concatenate([v.data for v in vals], axis=-1)
+        gathered = all_data.take(full_order, axis=-1)
+        group_sizes = [len(bs) for bs in band_idx_per_group]
+        parts = []
+        offset = 0
+        for sz in group_sizes:
+            chunk = gathered[..., offset:offset + sz]
+            if sz > 1:
+                chunk = chunk.sum(axis=-1, keepdims=True)
+            parts.append(chunk)
+            offset += sz
+        new_values = jnp.concatenate(parts, axis=-1) if len(parts) > 1 else parts[0]
+        return _densify_if_wider_than_dense(BEllpack(
+            first.start_row, first.end_row,
+            tuple(group_cols), new_values,
+            first.out_size, first.in_size,
+            batch_shape=first.batch_shape,
+        ), n)
 
     if len(vals) == 2 and K_total >= BELLPACK_DEDUP_VECTORISED_MIN:
         # Two-gather reorder: gather each operand in [dups | uniq] band
