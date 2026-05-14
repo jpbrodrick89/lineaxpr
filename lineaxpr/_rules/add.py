@@ -66,6 +66,16 @@ def _cols_equal(a, b) -> bool:
     Conservative: returns False for traced jnp arrays (can't compare at
     trace time). The caller falls back to band concat, which is correct
     just wider than necessary.
+
+    We INTENTIONALLY don't extend this to concrete jax.Array (even
+    though it would be safe at trace time) — see the perfect_match
+    investigation. Letting the `same_cols` fast path fire for concrete
+    jax.Array cols collapses the dedup-add into a single data-sum,
+    which then causes XLA's fusion to merge the cos-chain into the
+    downstream gather as a `broadcast(scalar, (n, K)) → gather(slice
+    1×K)` pattern. The gather pulls K identical values per position,
+    doing K× the work — measured +20-54% regression on NCXU2 at
+    n=2000-6200 despite a "cleaner" jaxpr.
     """
     if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
         return a.shape == b.shape and np.array_equal(a, b)
