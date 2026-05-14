@@ -38,7 +38,13 @@ def _(op, *, n, **params):
             new_batch = full_new[1:-1]
             new_out = full_new[-1]
             target_data_shape = new_batch + (new_out,)
-            new_values = op.data_broadcast.reshape(target_data_shape + (op.k,))
+            # Scalar-layout data (0-d) is invariant under any structural
+            # reshape — the value covers every `(b, r, band)` slot in
+            # the output BE just as it did in the input.
+            if op.data.ndim == 0:
+                new_values = op.data
+            else:
+                new_values = op.data_broadcast.reshape(target_data_shape + (op.k,))
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, np.ndarray):
@@ -68,7 +74,10 @@ def _(op, *, n, **params):
                 and full_new[1] == int(np.prod(op.batch_shape)) * op.out_size):
             total = full_new[1]
             nrows = total
-            new_values = op.data_broadcast.reshape(nrows, op.k)
+            if op.data.ndim == 0:
+                new_values = op.data
+            else:
+                new_values = op.data_broadcast.reshape(nrows, op.k)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, np.ndarray):
@@ -110,7 +119,10 @@ def _(op, *, n, **params):
             and int(np.prod(op.batch_shape)) * op.out_size == int(new_sizes[0])):
         prod_b = int(np.prod(op.batch_shape))
         total = prod_b * op.out_size
-        new_values = op.data_broadcast.reshape(total, op.k)
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            new_values = op.data_broadcast.reshape(total, op.k)
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, slice):
@@ -144,7 +156,10 @@ def _(op, *, n, **params):
         A = int(new_sizes[0])
         B_out = int(new_sizes[1])
         new_batch = (A,)
-        new_values = op.data_broadcast.reshape(A, B_out, op.k)
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            new_values = op.data_broadcast.reshape(A, B_out, op.k)
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, slice):
@@ -170,7 +185,10 @@ def _(op, *, n, **params):
             and op.start_row == 0 and op.end_row == op.out_size):
         new_batch = tuple(new_sizes[:-1])
         prefix = (1,) * len(new_batch)
-        new_values = op.data_broadcast.reshape(prefix + (op.nrows, op.k))
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            new_values = op.data_broadcast.reshape(prefix + (op.nrows, op.k))
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, np.ndarray):
@@ -202,7 +220,10 @@ def _(op, *, n, **params):
             and all(s == 1 for s in new_sizes[1:])
             and op.start_row == 0 and op.end_row == op.out_size):
         new_batch = tuple(new_sizes[:-1])
-        new_values = op.data_broadcast.reshape(new_batch + (1, op.k))
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            new_values = op.data_broadcast.reshape(new_batch + (1, op.k))
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, np.ndarray):
@@ -261,8 +282,8 @@ def _(op, *, n, **params):
         old_out = op.shape[nb]
         in_size = op.shape[-1]
         batch_total = int(np.prod(op.shape[:nb]))
-        nse_per_batch = op.data_broadcast.shape[nb]
-        flat_data = op.data_broadcast.reshape(batch_total, nse_per_batch)
+        nse_per_batch = op.data.shape[nb]
+        flat_data = op.data.reshape(batch_total, nse_per_batch)
         flat_indices = op.indices.reshape(batch_total, nse_per_batch, 2)
         offsets = jnp.arange(batch_total, dtype=flat_indices.dtype) * old_out
         new_rows = flat_indices[..., 0] + offsets[:, None]
@@ -335,7 +356,11 @@ def _(op, *, n, **params):
         # `batch=(out_size,), in=in_size, out=1`.
         n_extra = len(full_shape) - 2
         new_batch = (op.out_size,) + (1,) * (n_extra - 1)
-        new_data = op.data_broadcast.reshape(op.out_size, *([1] * n_extra), op.k)
+        if op.data.ndim == 0:
+            new_data = op.data
+        else:
+            new_data = op.data_broadcast.reshape(
+                op.out_size, *([1] * n_extra), op.k)
         new_in_cols = []
         for c in op.in_cols:
             if isinstance(c, np.ndarray):
