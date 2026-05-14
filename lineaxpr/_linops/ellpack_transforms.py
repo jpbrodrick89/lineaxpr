@@ -390,7 +390,11 @@ def _(op, *, n, **params):
                 and full_shape_t[-1] == op.shape[1]
                 and full_shape_t[1] > 1):
             new_batch = (int(full_shape_t[1]),)
-            new_data = jnp.broadcast_to(op.data_broadcast, new_batch + op.data_broadcast.shape)
+            if op.data.ndim == 0:
+                new_data = op.data  # scalar — invariant under new batch axis
+            else:
+                new_data = jnp.broadcast_to(
+                    op.data_broadcast, new_batch + op.data_broadcast.shape)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, np.ndarray):
@@ -423,12 +427,15 @@ def _(op, *, n, **params):
                 and full_shape_t[1] == op.shape[1]):
             B = int(full_shape_t[2])
             new_batch = (int(op.shape[1]),)  # original out becomes batch
-            # Data: (out, k) unbatched → (out, B, k) batched by
-            # broadcasting the new B-tile axis between out and k.
-            d2d = op.data_broadcast  # (out, k)
-            expanded = jnp.expand_dims(d2d, axis=-2)
-            target = d2d.shape[:-1] + (B,) + d2d.shape[-1:]
-            new_data = jnp.broadcast_to(expanded, target)
+            if op.data.ndim == 0:
+                new_data = op.data  # scalar — tile is a data no-op
+            else:
+                # Data: (out, k) unbatched → (out, B, k) batched by
+                # broadcasting the new B-tile axis between out and k.
+                d2d = op.data_broadcast  # (out, k)
+                expanded = jnp.expand_dims(d2d, axis=-2)
+                target = d2d.shape[:-1] + (B,) + d2d.shape[-1:]
+                new_data = jnp.broadcast_to(expanded, target)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, np.ndarray):
@@ -465,8 +472,11 @@ def _(op, *, n, **params):
             n_prepend = len(full_shape_t) - input_rank
             prepend = tuple(int(s) for s in full_shape_t[1:1 + n_prepend])
             new_batch = prepend + op.batch_shape
-            new_values_shape = prepend + op.data_broadcast.shape
-            new_data = jnp.broadcast_to(op.data_broadcast, new_values_shape)
+            if op.data.ndim == 0:
+                new_data = op.data  # scalar — invariant under prepended batches
+            else:
+                new_values_shape = prepend + op.data_broadcast.shape
+                new_data = jnp.broadcast_to(op.data_broadcast, new_values_shape)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, slice):
@@ -512,9 +522,14 @@ def _(op, *, n, **params):
                 and all(s == 1 for s in full_shape_t[1:-1])):
             new_batch = tuple(int(s) for s in full_shape_t[1:-1])  # all 1s
             n_new = len(new_batch)
-            new_data = op.data_broadcast
-            for _ in range(n_new):
-                new_data = jnp.expand_dims(new_data, axis=0)
+            # Scalar data is already invariant under added size-1 batch
+            # axes — no expand_dims chain needed.
+            if op.data.ndim == 0:
+                new_data = op.data
+            else:
+                new_data = op.data_broadcast
+                for _ in range(n_new):
+                    new_data = jnp.expand_dims(new_data, axis=0)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 # Leave 1D cols 1D (shared across batch). Multi-D / traced
@@ -637,8 +652,15 @@ def _(op, *, n, **params):
             and broadcast_dimensions[0] == len(shape) - 1
             and shape[-1] == op.out_size):
         new_batch = tuple(shape[:-1])
-        new_values_shape = new_batch + op.data_broadcast.shape
-        new_values = jnp.broadcast_to(op.data_broadcast, new_values_shape)
+        # Scalar-layout (0-d) data covers every (b, r, band) entry by
+        # construction — prepending batch axes is a data no-op. Other
+        # layouts need the explicit broadcast so consumers that read
+        # data via `data_broadcast` see the correct per-batch view.
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            new_values = jnp.broadcast_to(
+                op.data_broadcast, new_batch + op.data_broadcast.shape)
         return BEllpack(
             start_row=op.start_row, end_row=op.end_row,
             in_cols=op.in_cols, data=new_values,
@@ -655,7 +677,11 @@ def _(op, *, n, **params):
             and shape[-1] == op.out_size):
         prepend = tuple(shape[:len(shape) - input_rank])
         new_batch = prepend + op.batch_shape
-        new_values = jnp.broadcast_to(op.data_broadcast, prepend + op.data_broadcast.shape)
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            new_values = jnp.broadcast_to(
+                op.data_broadcast, prepend + op.data_broadcast.shape)
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if c.ndim == 1:
@@ -682,7 +708,14 @@ def _(op, *, n, **params):
             and all(s == 1 for s in shape[1:])
             and op.start_row == 0 and op.end_row == op.out_size):
         new_batch = tuple(shape[:-1])
-        new_values = op.data_broadcast.reshape(new_batch + (1, op.k))
+        # Output BE has nrows=1, k=op.k; the (n,) → (n, 1,..,1) bcast
+        # collapses the original out axis into a new batch dim and
+        # leaves nrows=1. Scalar data is invariant under that shape
+        # change (still covers all (b, r=0, band)).
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            new_values = op.data_broadcast.reshape(new_batch + (1, op.k))
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             new_in_cols.append(c.reshape(new_batch + (1,) + c.shape[1:]))
@@ -704,11 +737,15 @@ def _(op, *, n, **params):
         new_batch = tuple(shape[:-1])
         new_out = int(shape[-1])
         N = op.out_size
-        reshape_shape = (N,) + (1,) * (len(new_batch) - 1) + (1, op.k)
-        new_values = jnp.broadcast_to(
-            op.data_broadcast.reshape(reshape_shape),
-            new_batch + (new_out, op.k),
-        )
+        if op.data.ndim == 0:
+            # Scalar covers every (b, r, band) — no reshape/broadcast.
+            new_values = op.data
+        else:
+            reshape_shape = (N,) + (1,) * (len(new_batch) - 1) + (1, op.k)
+            new_values = jnp.broadcast_to(
+                op.data_broadcast.reshape(reshape_shape),
+                new_batch + (new_out, op.k),
+            )
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, np.ndarray):
