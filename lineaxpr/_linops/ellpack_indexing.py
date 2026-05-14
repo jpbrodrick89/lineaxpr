@@ -381,22 +381,13 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     k_out = B * dup * ep_k
     kind = updates._data_layout_kind()
 
-    # Row-uniform layouts (scalar / rows_equal): the per-row gather
-    # `data_b[batch_idx, order_stack]` returns a constant across the
-    # output K row axis, so the transpose+reshape collapses to a
-    # band-permutation only — no scatter/gather on data.
-    if kind == "scalar":
-        data_b = None  # unused
-    elif kind == "rows_equal":
-        # data shape is `(1, ep_k)` (unbatched) or `(*B_be, 1, ep_k)`
-        # (batched). Output band `(b*dup + d)*ep_k + k_idx` =
-        # source band `k_idx` of source batch `b` regardless of d.
-        data_b = None  # general path special-cases this
-    else:
-        # cols_equal / full: the per-row gather is meaningful; broadcast
-        # up to `(B, K_logical, ep_k)` so the fancy-gather can index it.
-        d2d = updates.data_broadcast
-        data_b = d2d if updates.n_batch == 1 else d2d[None]
+    # `data_b` is the broadcast-to-full updates tensor that the
+    # general-path fancy-gather indexes. Build it lazily — the B=1,
+    # dup=1 fast path below never touches `data_b`, so for that
+    # common case (NCXU2) the cols_equal `(11, 1)` data is never
+    # broadcast to `(11, 3)`, leaving a dead `broadcast_in_dim` in
+    # the emitted jaxpr that misleads XLA fusion downstream.
+    data_b = None
 
     # B=1, dup=1 special case (NCXU2-class unique-permutation scatter).
     # Skip the fancy-gather + transpose + reshape; just `data[perm]`.
@@ -450,7 +441,11 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
             )
             new_data = tiled.reshape(1, k_out)
     else:
-        assert data_b is not None  # narrowed by kind above
+        # cols_equal / full: now we genuinely need the broadcast view
+        # for the fancy-gather. Build it lazily so it isn't emitted
+        # on the B=1 dup=1 fast path above.
+        d2d = updates.data_broadcast
+        data_b = d2d if updates.n_batch == 1 else d2d[None]
         batch_idx = jnp.arange(B)[:, None, None]
         gathered = data_b[batch_idx, order_stack]  # (B, K, dup, ep_k)
         new_data = gathered.transpose(1, 0, 2, 3).reshape(K, k_out)

@@ -76,6 +76,20 @@ def _cols_equal(a, b) -> bool:
     1×K)` pattern. The gather pulls K identical values per position,
     doing K× the work — measured +20-54% regression on NCXU2 at
     n=2000-6200 despite a "cleaner" jaxpr.
+
+    Phase D re-investigation (current branch): with Phases A-C in
+    place we hoped the residual broadcast sites would be eliminated
+    and this gate could safely fire on tracers/concrete-jax. Re-tested
+    the extension (both `a is b` for tracers and value-comparison
+    for concretes) and confirmed the regression mode still fires:
+    walker_only improves (jaxpr 23→15 eqns) but bcoo_hessian
+    (runtime-primal) regresses 60-90% at production n. The broadcast
+    leaks through `_ellpack_to_bcoo`'s `(n, 1) → (n, k)` materialisation
+    plus the JAX-emitted `linearize(grad(f))` residual chain that
+    chains squeeze+broadcast pairs the walker passes through. Closing
+    those requires either a jaxpr DCE pre-pass or extending the BE
+    layout taxonomy (diag-aligned data). Until then, leave this
+    gate as np-only.
     """
     if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
         return a.shape == b.shape and np.array_equal(a, b)
@@ -358,13 +372,28 @@ def _add_be_dedup(vals, first, n):
     # (115 → 66) and is performance-equivalent within noise.
     all_parts: list = []
     for v in vals:
-        # Logical view: `(*batch, nrows, k)`; broadcast compressed
-        # layouts before splitting along the band axis.
-        v_data = v.data_broadcast
-        if v.k == 1:
-            all_parts.append(v_data)
+        kind = v._data_layout_kind()
+        if kind in ("scalar", "cols_equal"):
+            # Data is band-uniform — every band of this operand holds
+            # the same `(*batch, nrows, 1)` (cols_equal) or 0-d
+            # (scalar) tensor. Reuse `v.data` directly k times instead
+            # of broadcasting to full `(*batch, nrows, k)` and
+            # splitting into k identical chunks. Each `all_parts`
+            # entry must be band-shape-compatible — scalar / cols_equal
+            # both broadcast against the other operand's parts at
+            # accumulation time.
+            for _ in range(v.k):
+                all_parts.append(v.data)
+        elif v.k == 1:
+            all_parts.append(v.data)
+        elif kind == "rows_equal":
+            # rows_equal `(*batch, 1, k)` — bands differ but rows
+            # uniform; split along the band axis directly (no
+            # broadcast to full).
+            all_parts.extend(jnp.split(v.data, v.k, axis=-1))
         else:
-            all_parts.extend(jnp.split(v_data, v.k, axis=-1))
+            # full layout — already (*batch, nrows, k); split as-is.
+            all_parts.extend(jnp.split(v.data, v.k, axis=-1))
     group_values: list = [None] * new_k  # type: ignore[assignment]
     for i, part in enumerate(all_parts):
         g = int(inverse[i])
@@ -372,8 +401,22 @@ def _add_be_dedup(vals, first, n):
             group_values[g] = part
         else:
             group_values[g] = group_values[g] + part
-    new_values = (jnp.concatenate(group_values, axis=-1)
-                  if len(group_values) > 1 else group_values[0])
+    if len(group_values) > 1:
+        # Multi-group concat → result is `(*batch, nrows, new_k)` full.
+        # Each `part` may still be in a compressed shape (0-d scalar or
+        # `(*batch, nrows, 1)`) from the no-broadcast path above;
+        # promote to the canonical row-shape before concat so they line
+        # up along the band axis.
+        target = first.batch_shape + (first.nrows, 1)
+        promoted = [
+            g if hasattr(g, 'shape') and g.shape == target
+            else jnp.broadcast_to(g, target)
+            for g in group_values
+        ]
+        new_values = jnp.concatenate(promoted, axis=-1)
+    else:
+        # Single group — preserve the compressed shape we built up.
+        new_values = group_values[0]
     return _densify_if_wider_than_dense(BEllpack(
         first.start_row, first.end_row,
         tuple(group_cols), new_values,
