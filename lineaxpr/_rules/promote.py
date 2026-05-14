@@ -46,9 +46,17 @@ from .._linops import (
 
 def _diag_to_be(d, transposed):
     """Promote a Diagonal/ConstantDiagonal to a single-band BEllpack
-    (in_cols=arange(n), data=values) at the requested transposed flag."""
+    (in_cols=arange(n), data=values) at the requested transposed flag.
+
+    CD → scalar (0-d) BE data; Diagonal → cols_equal-shape (n, 1).
+    Preserving the CD's original 0-d Tracer identity is load-bearing
+    for Phase D: `_add_be_dedup`'s same-data merge fires only when
+    `BE.data is BE.data` (Python identity) across operands — handing
+    `d.data` straight through avoids a `jnp.broadcast_to` that would
+    create a distinct Tracer.
+    """
     if isinstance(d, ConstantDiagonal):
-        data = jnp.broadcast_to(jnp.asarray(d.data), (d.n,))
+        data = d.data  # already a 0-d jax.Array (CD interns at init)
     else:
         data = d.data
     return BEllpack(

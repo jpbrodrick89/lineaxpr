@@ -238,14 +238,43 @@ def _slice_be_rows(ep, lo, hi):
 def _add_be_dedup(vals, first, n):
     """Partial-match band dedup for all-BEllpack same-range operands.
 
-    Groups bands across operands by column equality; sums values within
-    each group to emit one band per unique column pattern. For the
-    2-operand case with K_total >= BELLPACK_DEDUP_VECTORISED_MIN, uses
-    a two-gather reorder (2 HLO gathers vs K_total lax.slice ops).
+    Three layers:
 
-    Returns a BEllpack if dedup reduces K, otherwise None (caller falls
-    through to band-widen).
+    1. **Same-data merge** (Phase D): if every operand shares the
+       exact same `BE.data` field (Python identity) AND that data is
+       in a layout that doesn't depend on `k` (scalar 0-d or
+       cols_equal `(nrows, 1)`), the merged BE just concatenates
+       `in_cols` and keeps the shared data. No band-widen, no
+       group dedup. Triggered by NCXU2's `y + y[i1] + y[i2]`-style
+       J_g indicator chains where multiple `gather_op(CD)` calls
+       inherit the CD's interned 0-d data Tracer.
+    2. **Column-key dedup**: bands grouped by `in_cols` equality;
+       same-col bands sum.
+    3. Fallback band-widen handled in the caller.
+
+    Returns a BEllpack if any dedup applies, otherwise None.
     """
+    # Phase D same-data merge. Since all operands share the data
+    # tensor (Python `is`), they have the same shape too. We only
+    # fire when that shape is independent of `k`:
+    #   scalar `()` or `(1, 1)` — covers any output k;
+    #   cols_equal `(*batch, nrows, 1)` — covers any output k.
+    # rows_equal `(1, k_old)` and full `(nrows, k_old)` would need
+    # k_old == sum_k, which doesn't apply when merging distinct
+    # operands.
+    shared = vals[0].data
+    if all(v.data is shared for v in vals[1:]):
+        first_kind = vals[0]._data_layout_kind()
+        if first_kind in ("scalar", "cols_equal"):
+            new_in_cols = tuple(c for v in vals for c in v.in_cols)
+            return BEllpack(
+                first.start_row, first.end_row,
+                new_in_cols, shared,
+                first.out_size, first.in_size,
+                batch_shape=first.batch_shape,
+                transposed=first.transposed,
+            )
+
     K_total = sum(v.k for v in vals)
 
     def _col_key(c):

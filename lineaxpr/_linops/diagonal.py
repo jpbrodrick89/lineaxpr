@@ -30,13 +30,24 @@ from .dense import _bid_with_extra_batch
 
 
 class ConstantDiagonal:
-    """Diagonal matrix with all entries equal to `value`."""
+    """Diagonal matrix with all entries equal to `value`.
+
+    `data` is normalized to a 0-d `jax.Array` at construction. The
+    normalization is load-bearing for Phase D's same-data dedup: the
+    `BE.data is other.data` check downstream relies on the underlying
+    array being a stable object across rule invocations (e.g. multiple
+    `gather_op(CD)` calls on the same CD share their output BE's
+    `.data` field, enabling `_add_be_dedup` to merge same-data
+    different-cols BEs without band-widening).
+    """
 
     __slots__ = ("n", "data")
 
     def __init__(self, n: int, data: Any = 1.0):
         self.n = n
-        self.data = data
+        # Intern once: subsequent `jnp.asarray(self.data)` calls are
+        # no-ops, preserving Python `is` identity across rule emissions.
+        self.data = data if isinstance(data, jax.Array) else jnp.asarray(data)
 
     @property
     def shape(self):
