@@ -351,12 +351,19 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     ep_k = updates.k
     k_out = B * dup * ep_k
 
-    # Normalise data to (B, nrows, ep_k); prepend a size-1 batch axis
-    # when the updates BE is unbatched. Compressed layouts that the
-    # general path's fancy-gather can't index directly get broadcast
-    # up — the B=1 dup=1 shortcut below handles scalar without this.
-    d2d = updates.data_broadcast
-    data_b = d2d if updates.n_batch == 1 else d2d[None]
+    # Scalar (0-d) updates data: every (b, r, band) holds the same
+    # value, so the fancy-gather + transpose + reshape collapses to
+    # a no-op. The output BE has nrows=K, k=B*dup*ep_k — scalar
+    # layout (0-d) covers all `(r, band)` slots in that shape too.
+    # Defer broadcast cost only when we actually need it.
+    if updates.data.ndim == 0:
+        data_b = None  # unused on the scalar path
+    else:
+        # Compressed (non-scalar) layouts that the general path's
+        # fancy-gather can't index directly get broadcast up — the
+        # B=1 dup=1 shortcut below handles scalar without this.
+        d2d = updates.data_broadcast
+        data_b = d2d if updates.n_batch == 1 else d2d[None]
 
     # B=1, dup=1 special case (NCXU2-class unique-permutation scatter).
     # Skip the fancy-gather + transpose + reshape; just `data[perm]`.
@@ -383,9 +390,14 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
         )
 
     # General path: one fancy-gather → transpose+flatten band dims.
-    batch_idx = jnp.arange(B)[:, None, None]
-    gathered = data_b[batch_idx, order_stack]  # (B, K, dup, ep_k)
-    new_data = gathered.transpose(1, 0, 2, 3).reshape(K, k_out)
+    if updates.data.ndim == 0:
+        # Scalar-layout fast path: nothing to gather.
+        new_data = updates.data
+    else:
+        assert data_b is not None  # narrowed by ndim branch above
+        batch_idx = jnp.arange(B)[:, None, None]
+        gathered = data_b[batch_idx, order_stack]  # (B, K, dup, ep_k)
+        new_data = gathered.transpose(1, 0, 2, 3).reshape(K, k_out)
 
     # in_cols: iterate (b, d, k_idx) matching the data flatten order.
     # Shared 1D cols (no batch axis) index directly by src; batched
