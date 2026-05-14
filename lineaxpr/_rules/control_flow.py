@@ -178,7 +178,11 @@ def _select_n_rule(invals, traced, n, **params):
                 # data is always (*batch, nrows, k); pred broadcasts
                 # against the leading axes, add the k axis explicitly.
                 mask = (pred_slice == t_idx)[..., None]
-            new_values = jnp.where(mask, t_case.data_broadcast,
+            # Raw `.data` preserves compression when the mask matches
+            # the layout's varying axis (scalar pred → scalar result;
+            # per-row mask + scalar data → cols_equal result via
+            # natural broadcasting).
+            new_values = jnp.where(mask, t_case.data,
                                    jnp.zeros((), t_case.dtype))
             return BEllpack(
                 t_case.start_row, t_case.end_row, t_case.in_cols,
@@ -221,8 +225,14 @@ def _select_n_rule(invals, traced, n, **params):
             # select_n with bool pred: cases[0] when pred is False, cases[1] when True
             # (matching lax.select_n semantics for 2-case).
             if len(cases) == 2:
+                # Pass raw data so scalar / cols_equal / rows_equal
+                # inputs preserve their layout when natural broadcasting
+                # allows it (e.g. scalar pred + two scalar cases →
+                # scalar result). Promotion to fuller layouts happens
+                # automatically when pred or another case has a
+                # non-uniform layout.
                 new_values = jnp.where(
-                    pred_b, cases[1].data_broadcast, cases[0].data_broadcast)
+                    pred_b, cases[1].data, cases[0].data)
             else:
                 # N-way: use lax.select_n on stacked values.
                 stacked = jnp.stack(

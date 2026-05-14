@@ -121,12 +121,14 @@ def _broadcast_be_to_batch(be, target_batch_shape):
     if not all(s == t or s == 1 for s, t in
                zip(be.batch_shape, target_batch_shape)):
         return None
-    # Broadcast values up to the logical (*target_batch, nrows, k).
-    # `.data_broadcast` already produces the unbatched (`(*be.batch,
-    # nrows, k)`) view; broadcasting that to the wider target batch
-    # is then a single jnp.broadcast_to call.
-    new_values = jnp.broadcast_to(
-        be.data_broadcast, target_batch_shape + (be.nrows, be.k))
+    # Scalar (0-d) data covers any batch shape by definition — keep
+    # it 0-d. Otherwise broadcast up to the logical
+    # `(*target_batch, nrows, k)`.
+    if be.data.ndim == 0:
+        new_values = be.data
+    else:
+        new_values = jnp.broadcast_to(
+            be.data_broadcast, target_batch_shape + (be.nrows, be.k))
     # Broadcast cols.
     new_in_cols: list[ColArr] = []
     for c in be.in_cols:
@@ -216,10 +218,15 @@ def _slice_be_rows(ep, lo, hi):
         c[rel_lo:rel_hi] if c.ndim == 1 else c[..., rel_lo:rel_hi]
         for c in ep.in_cols
     )
-    # Logical data is `(*batch, nrows, k)`; broadcast compressed
-    # layouts before slicing the nrows axis.
-    sl = (slice(None),) * ep.n_batch + (slice(rel_lo, rel_hi), slice(None))
-    new_values = ep.data_broadcast[sl]
+    # Row-uniform layouts (scalar / rows_equal) carry one value per
+    # row already — slicing rows is a no-op on storage. cols_equal /
+    # full need the actual slice on the nrows axis.
+    kind = ep._data_layout_kind()
+    if kind in ("scalar", "rows_equal"):
+        new_values = ep.data
+    else:
+        sl = (slice(None),) * ep.n_batch + (slice(rel_lo, rel_hi), slice(None))
+        new_values = ep.data[sl]
     return BEllpack(lo, hi, new_in_cols, new_values,
                    ep.out_size, ep.in_size, batch_shape=ep.batch_shape)
 

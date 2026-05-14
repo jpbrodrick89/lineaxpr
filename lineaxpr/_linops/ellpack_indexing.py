@@ -45,8 +45,13 @@ def _(op, *, n, start_indices, **params):
                 if not idx_static and isinstance(c_full, np.ndarray):
                     c_full = jnp.asarray(c_full)
                 new_in_cols.append(c_full[row_flat, col_flat].reshape(leading))
-            vals = op.data_broadcast[row_flat, col_flat]
-            vals = vals.reshape(leading + (op.k,))
+            # Scalar (0-d) data: every (r, b) point holds the same
+            # value — point-gather and reshape are both data no-ops.
+            if op.data.ndim == 0:
+                vals = op.data
+            else:
+                vals = op.data_broadcast[row_flat, col_flat]
+                vals = vals.reshape(leading + (op.k,))
             return BEllpack(
                 start_row=0, end_row=new_out,
                 in_cols=tuple(new_in_cols), data=vals,
