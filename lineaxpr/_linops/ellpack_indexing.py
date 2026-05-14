@@ -232,8 +232,50 @@ def _be_build_via_scatter(updates, batched_perm, start, K, out_size):
     data_b = updates.data if updates.n_batch == 1 else updates.data[None]
     local_perm = batched_perm - start  # (B, K), values in [0, K)
 
-    # Single scatter directly into the final (K, k_out) buffer. Each
-    # source entry `data_b[b, k_src, k_idx]` writes to
+    # Static-perm fast path: precompute the inverse permutation at
+    # trace time and emit a plain gather instead of a scatter. Avoids
+    # the `lax.scatter` HLO op (slower than gather on CPU). For NCXU2-
+    # class problems (B=1, perm is a static np.ndarray bijection of
+    # [0, K)), this collapses the whole scatter-add chain in the
+    # walker output to one gather + in_cols precomputed at trace time.
+    if not is_traced:
+        # `inv_perm[b, dst]` = the k_src that maps to dst row.
+        inv_perm = np.argsort(local_perm, axis=1)              # (B, K)
+        if B == 1 and updates.n_batch == 0:
+            # Most common: 1D gather, no batch axis on data.
+            new_data = jnp.asarray(updates.data)[inv_perm[0]]   # (K, ep_k)
+        else:
+            b_idx = np.arange(B)[:, None]                       # (B, 1)
+            data_gathered = data_b[b_idx, inv_perm]              # (B, K, ep_k)
+            new_data = data_gathered.transpose(1, 0, 2).reshape(K, k_out)
+
+        # in_cols: B * ep_k bands. Iterate (b, col) outer-to-inner.
+        # For np / concrete-jax.Array cols, index with inv_perm at trace
+        # time (no runtime work). Tracer cols need a runtime gather.
+        new_in_cols: list[ColArr] = []
+        for b in range(B):
+            for col in updates.in_cols:
+                if isinstance(col, np.ndarray):
+                    src = col if col.ndim == 1 else col[b]
+                    new_in_cols.append(src[inv_perm[b]].astype(np.intp))
+                elif not isinstance(col, jax.core.Tracer):
+                    col_np = np.asarray(col)
+                    src = col_np if col_np.ndim == 1 else col_np[b]
+                    new_in_cols.append(src[inv_perm[b]].astype(np.intp))
+                else:
+                    col_j = jnp.asarray(col)
+                    src = col_j if col_j.ndim == 1 else col_j[b]
+                    new_in_cols.append(src[jnp.asarray(inv_perm[b])])
+
+        return BEllpack(
+            start_row=start, end_row=start + K,
+            in_cols=tuple(new_in_cols), data=new_data,
+            out_size=out_size, in_size=updates.in_size,
+            transposed=updates.transposed,
+        )
+
+    # Traced perm fallback: keep the scatter. Each source entry
+    # `data_b[b, k_src, k_idx]` writes to
     # `new_data[local_perm[b, k_src], b * ep_k + k_idx]`. `col_idx`
     # encodes the band-ordering (b outermost, k_idx inside) so the
     # output bands line up the same way as `_be_build_from_order_stack`.
@@ -242,22 +284,25 @@ def _be_build_via_scatter(updates, batched_perm, start, K, out_size):
     new_data = (jnp.zeros((K, k_out), dtype=updates.data.dtype)
                 .at[row_idx, col_idx[:, None, :]].set(data_b))
 
-    # in_cols: B * ep_k bands. Iterate (b, col) outer-to-inner. Preserve
-    # np.ndarray for static perms so downstream BE optimisations that
-    # check `isinstance(col, np.ndarray)` still fire.
+    # in_cols: B * ep_k bands. Traced fallback — emit jnp scatter that
+    # supports both np.ndarray (preserved as concrete) and Tracer cols.
     new_in_cols: list[ColArr] = []
     for b in range(B):
         for col in updates.in_cols:
-            col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
-            src = col_np if col_np.ndim == 1 else col_np[b]
-            if is_traced:
-                buf = (jnp.zeros(K, dtype=col_np.dtype)
-                       .at[local_perm[b]].set(src))
-                new_in_cols.append(buf.astype(jnp.int64))
+            if isinstance(col, np.ndarray):
+                col_dtype = col.dtype
+                src = col if col.ndim == 1 else col[b]
+            elif not isinstance(col, jax.core.Tracer):
+                col_np = np.asarray(col)
+                col_dtype = col_np.dtype
+                src = col_np if col_np.ndim == 1 else col_np[b]
             else:
-                buf = np.zeros(K, dtype=col_np.dtype)
-                buf[local_perm[b]] = src
-                new_in_cols.append(buf.astype(np.intp))
+                col_j = jnp.asarray(col)
+                col_dtype = col_j.dtype
+                src = col_j if col_j.ndim == 1 else col_j[b]
+            buf = (jnp.zeros(K, dtype=col_dtype)
+                   .at[local_perm[b]].set(src))
+            new_in_cols.append(buf.astype(jnp.int64))
 
     return BEllpack(
         start_row=start, end_row=start + K,
@@ -391,14 +436,16 @@ def _(updates, *, n, operand, scatter_indices, **params):
     else:
         batched_out_idx = scatter_indices[..., 0]
 
-    # Unique-permutation fast path: when indices are known unique
-    # (kept_single by construction, or eqn-level unique_indices=True)
-    # the scatter is a contiguous row reshuffle and we can build the BE
-    # directly via scatter on data and in_cols — no argsort needed.
-    # Works for both static (np.ndarray) and traced (jax.Array, when
-    # K == out_size) indices.
+    # Unique-permutation fast path. JAX's scatter-add doesn't auto-
+    # detect uniqueness (`params["unique_indices"]` defaults to False
+    # even when the indices ARE a permutation). We self-detect for
+    # static np indices via min/max/K check in `_try_unique_perm`. For
+    # traced indices we only fire when the upstream hint says unique
+    # (the existing traced-path BE construction has latent bugs the
+    # auto-fire would expose otherwise).
     unique_hint = kept_single or params.get("unique_indices", False)
-    if unique_hint:
+    is_static_idx = isinstance(batched_out_idx, np.ndarray)
+    if is_static_idx or unique_hint:
         detection = _try_unique_perm(batched_out_idx, out_size)
         if detection is not None:
             start, K = detection
