@@ -123,15 +123,65 @@ def _(op, *, n, start_indices, **params):
                 gathered = jnp.asarray(cr)[local_clipped].reshape(
                     batch_shape + (N,))
             new_in_cols.append(gathered)
-        vals = op.data_broadcast[local_clipped].reshape(batch_shape + (N, op.k))
-        if mask is not None:
-            mask_r = mask.reshape(batch_shape + (N,))
-            vals = jnp.where(mask_r[..., None], vals, 0)
+        # Compression-aware gather. Scalar / rows_equal layouts encode
+        # "all rows identical" — gathering rows can't change the stored
+        # tensor, so the data passes through unchanged. cols_equal
+        # `(nrows, 1)` gathers to `(N, 1)` and stays cols_equal. Full
+        # `(nrows, k)` gathers normally.
+        kind = op._data_layout_kind()
+        if kind in ("scalar", "rows_equal"):
+            vals = op.data
+            sentinel_zero = jnp.zeros((), op.dtype)
+            if mask is not None:
+                if op.data.ndim == 0:
+                    # Result must vary across the gathered rows (some
+                    # are masked, some aren't) — promote to cols_equal.
+                    mask_r = mask.reshape(batch_shape + (N,))
+                    vals = jnp.where(mask_r[..., None],
+                                     jnp.broadcast_to(vals,
+                                                      batch_shape + (N, 1)),
+                                     sentinel_zero)
+                else:
+                    # rows_equal `(1, k)` → mask promotes to `(N, k)`.
+                    mask_r = mask.reshape(batch_shape + (N,))
+                    vals = jnp.where(mask_r[..., None],
+                                     jnp.broadcast_to(vals,
+                                                      batch_shape + (N, op.k)),
+                                     sentinel_zero)
+        else:
+            # cols_equal / full both have nrows as their first axis (or
+            # `n_batch=0` then leading axis); `data_broadcast[local]`
+            # selects rows; cols_equal stays cols_equal `(N, 1)`, full
+            # stays full `(N, k)`.
+            if kind == "cols_equal":
+                # data is `(nrows, 1)`; gather rows → `(N, 1)` cols_equal.
+                vals = op.data[local_clipped].reshape(batch_shape + (N, 1))
+            else:
+                vals = op.data[local_clipped].reshape(
+                    batch_shape + (N, op.k))
+            if mask is not None:
+                mask_r = mask.reshape(batch_shape + (N,))
+                vals = jnp.where(mask_r[..., None], vals, 0)
         if point_gather_kept:
+            # `kept` form bumps batch by N and sets nrows=1, k stays.
+            # Scalar / rows_equal data is invariant under the batch
+            # expansion; cols_equal `(N, 1)` becomes scalar (one value
+            # per batch slot; nrows=1 collapses the row axis).
+            if kind in ("scalar", "rows_equal") and mask is None:
+                data_kept = vals
+            elif kind == "cols_equal" and mask is None:
+                # `vals` is `(batch, N, 1)` after gather. The kept-form
+                # output BE has batch=`batch + (N,)`, nrows=1, k=1 → tail
+                # `(1, 1)` is scalar layout. Drop the gather dim via the
+                # natural `[..., None, :]` shape promotion: that yields
+                # `(batch, N, 1, 1)` which is scalar for the new BE.
+                data_kept = vals[..., None, :]
+            else:
+                data_kept = vals[..., None, :]
             return BEllpack(
                 start_row=0, end_row=1,
                 in_cols=tuple(c[..., None] for c in new_in_cols),
-                data=vals[..., None, :],
+                data=data_kept,
                 out_size=1, in_size=op.in_size,
                 batch_shape=batch_shape + (N,),
             )
