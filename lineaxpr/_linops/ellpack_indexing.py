@@ -151,19 +151,20 @@ def _(op, *, n, start_indices, **params):
     return dense[row_idx]
 
 
-def _try_unique_perm(batched_out_idx, out_size):
+def _try_unique_perm(batched_out_idx, out_size, unique_hint):
     """If `batched_out_idx` represents a unique-permutation scatter
     pattern (each batch's indices a contiguous unique range
     `[start, start+K)`), return `(start, K)`. Else None.
 
-    Two cases:
-    - Static np.ndarray indices: verify per-row that
-      `max - min + 1 == K` AND all rows share `(start, K)` (no duplicates
-      implied by the caller's `unique_hint=True`).
-    - Traced jax.Array indices: can't inspect values, so only the
-      full-coverage case fires (`K == out_size` ⇒ `start = 0` by
-      shape). For partial coverage, `start` is traced and BE can't
-      hold a traced start_row → caller falls back to BCOO."""
+    Static np.ndarray indices: contiguous min/max/K covers the range
+    but doesn't prove uniqueness (e.g. `[0, 1, 1, 3]` has min=0,
+    max=3, K=4 yet duplicates 1). If `unique_hint` is set we trust
+    it; otherwise verify via `np.unique(...).size == K`.
+
+    Traced jax.Array indices: values can't be inspected. Require
+    `unique_hint=True` — coverage alone doesn't imply uniqueness
+    (NCXUN/U2's `(2*(i+1) - 1) % n` for even n hits each odd value
+    twice and misses all evens, yet has K == out_size)."""
     if isinstance(batched_out_idx, np.ndarray):
         idx_2d = (batched_out_idx if batched_out_idx.ndim == 2
                   else batched_out_idx[None, :])
@@ -174,8 +175,15 @@ def _try_unique_perm(batched_out_idx, out_size):
         maxs = idx_2d.max(axis=1)
         if not ((mins == mins[0]).all() and (maxs - mins + 1 == K).all()):
             return None
+        if not unique_hint:
+            # Verify uniqueness statically (each row must have K distinct values).
+            for row in idx_2d:
+                if np.unique(row).size != K:
+                    return None
         return int(mins[0]), K
-    # Traced: only full-coverage fast path.
+    # Traced: trust upstream's unique_hint only.
+    if not unique_hint:
+        return None
     K = batched_out_idx.shape[-1]
     if K != out_size:
         return None
@@ -213,74 +221,35 @@ def _detect_be_structure(idx_2d):
 
 
 def _be_build_via_scatter(updates, batched_perm, start, K, out_size):
-    """Build the merged BE for a unique-permutation scatter. Each row
-    of `batched_perm` (shape `(B, K)`) is a permutation of
-    `[start, start + K)`. Output BE has `start_row=start`,
-    `end_row=start+K`, `k = B * updates.k`.
+    """Build the merged BE for a TRACED unique-permutation scatter.
+    Static-perm callers go through `_be_build_from_order_stack` with
+    dup=1 (cleaner; gather via precomputed inverse perm). This builder
+    is the traced-perm fallback: emits a real `lax.scatter` HLO op.
 
-    Uses scatter (`.at[].set()`) instead of argsort+gather — exactly
-    the dual representation of the inverse permutation. Works for both
-    np.ndarray (static) and jax.Array (traced) `batched_perm`."""
+    Each row of `batched_perm` (shape `(B, K)`) must be a permutation
+    of `[start, start + K)` — the caller's `_try_unique_perm` only
+    returns the traced fast path when `unique_hint=True`.
+
+    Output BE has `start_row=start`, `end_row=start+K`, `k = B * updates.k`."""
+    assert not isinstance(batched_perm, np.ndarray), (
+        "_be_build_via_scatter is for traced perms; static goes via "
+        "_be_build_from_order_stack with dup=1")
     B = batched_perm.shape[0]
     ep_k = updates.k
     k_out = B * ep_k
-    is_traced = not isinstance(batched_perm, np.ndarray)
-    arange_lib = jnp if is_traced else np
 
     # Normalise data to (B, K, ep_k); prepend a size-1 batch axis when
     # `updates` is unbatched.
     data_b = updates.data if updates.n_batch == 1 else updates.data[None]
     local_perm = batched_perm - start  # (B, K), values in [0, K)
 
-    # Static-perm fast path: precompute the inverse permutation at
-    # trace time and emit a plain gather instead of a scatter. Avoids
-    # the `lax.scatter` HLO op (slower than gather on CPU). For NCXU2-
-    # class problems (B=1, perm is a static np.ndarray bijection of
-    # [0, K)), this collapses the whole scatter-add chain in the
-    # walker output to one gather + in_cols precomputed at trace time.
-    if not is_traced:
-        # `inv_perm[b, dst]` = the k_src that maps to dst row.
-        inv_perm = np.argsort(local_perm, axis=1)              # (B, K)
-        if B == 1 and updates.n_batch == 0:
-            # Most common: 1D gather, no batch axis on data.
-            new_data = jnp.asarray(updates.data)[inv_perm[0]]   # (K, ep_k)
-        else:
-            b_idx = np.arange(B)[:, None]                       # (B, 1)
-            data_gathered = data_b[b_idx, inv_perm]              # (B, K, ep_k)
-            new_data = data_gathered.transpose(1, 0, 2).reshape(K, k_out)
-
-        # in_cols: B * ep_k bands. Iterate (b, col) outer-to-inner.
-        # For np / concrete-jax.Array cols, index with inv_perm at trace
-        # time (no runtime work). Tracer cols need a runtime gather.
-        new_in_cols: list[ColArr] = []
-        for b in range(B):
-            for col in updates.in_cols:
-                if isinstance(col, np.ndarray):
-                    src = col if col.ndim == 1 else col[b]
-                    new_in_cols.append(src[inv_perm[b]].astype(np.intp))
-                elif not isinstance(col, jax.core.Tracer):
-                    col_np = np.asarray(col)
-                    src = col_np if col_np.ndim == 1 else col_np[b]
-                    new_in_cols.append(src[inv_perm[b]].astype(np.intp))
-                else:
-                    col_j = jnp.asarray(col)
-                    src = col_j if col_j.ndim == 1 else col_j[b]
-                    new_in_cols.append(src[jnp.asarray(inv_perm[b])])
-
-        return BEllpack(
-            start_row=start, end_row=start + K,
-            in_cols=tuple(new_in_cols), data=new_data,
-            out_size=out_size, in_size=updates.in_size,
-            transposed=updates.transposed,
-        )
-
-    # Traced perm fallback: keep the scatter. Each source entry
+    # Single scatter into the final (K, k_out) buffer. Each source entry
     # `data_b[b, k_src, k_idx]` writes to
     # `new_data[local_perm[b, k_src], b * ep_k + k_idx]`. `col_idx`
     # encodes the band-ordering (b outermost, k_idx inside) so the
     # output bands line up the same way as `_be_build_from_order_stack`.
     row_idx = local_perm[:, :, None]                       # (B, K, 1)
-    col_idx = arange_lib.arange(k_out).reshape(B, ep_k)    # band indices
+    col_idx = jnp.arange(k_out).reshape(B, ep_k)           # band indices
     new_data = (jnp.zeros((K, k_out), dtype=updates.data.dtype)
                 .at[row_idx, col_idx[:, None, :]].set(data_b))
 
@@ -335,7 +304,27 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     d2d = updates.data
     data_b = d2d if updates.n_batch == 1 else d2d[None]
 
-    # Data: one fancy-gather → transpose+flatten band dims.
+    # B=1, dup=1 special case (NCXU2-class unique-permutation scatter).
+    # Skip the fancy-gather + transpose + reshape; just `data[perm]`.
+    if B == 1 and dup == 1:
+        perm = order_stack[0, :, 0]                          # (K,)
+        if updates.n_batch == 0:
+            new_data = updates.data[perm]                    # (K, ep_k)
+        else:
+            new_data = updates.data[0][perm]
+        new_in_cols: list[ColArr] = []
+        for col in updates.in_cols:
+            col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
+            gathered_col = col_np[perm] if col_np.ndim == 1 else col_np[0, perm]
+            new_in_cols.append(gathered_col.astype(np.intp))
+        return BEllpack(
+            start_row=start, end_row=start + K,
+            in_cols=tuple(new_in_cols), data=new_data,
+            out_size=out_size, in_size=updates.in_size,
+            transposed=updates.transposed,
+        )
+
+    # General path: one fancy-gather → transpose+flatten band dims.
     batch_idx = jnp.arange(B)[:, None, None]
     gathered = data_b[batch_idx, order_stack]  # (B, K, dup, ep_k)
     new_data = gathered.transpose(1, 0, 2, 3).reshape(K, k_out)
@@ -343,7 +332,7 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     # in_cols: iterate (b, d, k_idx) matching the data flatten order.
     # Shared 1D cols (no batch axis) index directly by src; batched
     # cols index per-batch.
-    new_in_cols: list[ColArr] = []
+    new_in_cols = []
     for b in range(B):
         for d in range(dup):
             src = order_stack[b, :, d]
@@ -438,21 +427,30 @@ def _(updates, *, n, operand, scatter_indices, **params):
 
     # Unique-permutation fast path. JAX's scatter-add doesn't auto-
     # detect uniqueness (`params["unique_indices"]` defaults to False
-    # even when the indices ARE a permutation). We self-detect for
-    # static np indices via min/max/K check in `_try_unique_perm`. For
-    # traced indices we only fire when the upstream hint says unique
-    # (the existing traced-path BE construction has latent bugs the
-    # auto-fire would expose otherwise).
+    # even when the indices ARE a permutation). `_try_unique_perm`
+    # encapsulates the gate: static path self-verifies via np.unique
+    # when `unique_hint` is False; traced path requires `unique_hint`.
     unique_hint = kept_single or params.get("unique_indices", False)
-    is_static_idx = isinstance(batched_out_idx, np.ndarray)
-    if is_static_idx or unique_hint:
-        detection = _try_unique_perm(batched_out_idx, out_size)
-        if detection is not None:
-            start, K = detection
-            perm_2d = (batched_out_idx if batched_out_idx.ndim == 2
-                       else batched_out_idx[None, :])
-            return _be_build_via_scatter(
-                updates, perm_2d, start, K, out_size)
+    detection = _try_unique_perm(batched_out_idx, out_size, unique_hint)
+    if detection is not None:
+        start, K = detection
+        perm_2d = (batched_out_idx if batched_out_idx.ndim == 2
+                   else batched_out_idx[None, :])
+        if isinstance(batched_out_idx, np.ndarray):
+            # Static path: route through the order-stack builder with
+            # dup=1. Sharing the path means the B=1, dup=1 special case
+            # in `_be_build_from_order_stack` automatically handles
+            # the unique-perm case (just `data[inv_perm]` — no transpose
+            # or reshape). `argsort` runs at trace time; output is the
+            # inverse permutation expressed as an (B, K, 1) order_stack.
+            local_perm = perm_2d - start
+            order_stack = np.argsort(local_perm, axis=1)[:, :, None]
+            return _be_build_from_order_stack(
+                updates, order_stack, start, out_size)
+        # Traced path: use the scatter-based builder (only safe when
+        # `unique_hint` was True — already enforced by `_try_unique_perm`).
+        return _be_build_via_scatter(
+            updates, perm_2d, start, K, out_size)
 
     # General structural path: static indices, contiguous + equal
     # multiplicity (dup>=1) across all slices → merged BE via
