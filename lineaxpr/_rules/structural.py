@@ -89,7 +89,7 @@ def _concatenate_rule(invals, traced, n, **params):
             # through to dense.
             max_k = max(v.k for v in invals)
             def _widen_values_batch(v):
-                vals = v.data
+                vals = v.data_broadcast
                 if v.k < max_k:
                     pad = [(0, 0)] * vals.ndim
                     pad[-1] = (0, max_k - v.k)
@@ -176,7 +176,7 @@ def _concatenate_rule(invals, traced, n, **params):
             # (shorter operands pad with -1 sentinels + 0 values).
             max_k = max(v.k for v in invals)
             def _widen_values(v):
-                vals = v.data
+                vals = v.data_broadcast
                 if v.k < max_k:
                     pad = [(0, 0)] * vals.ndim
                     pad[-1] = (0, max_k - v.k)
@@ -256,9 +256,10 @@ def _concatenate_rule(invals, traced, n, **params):
         # so downstream rules see the canonical V-at-0 layout.
         promote_transposed = (dimension == 1)
         if isinstance(op, ConstantDiagonal):
+            # CD = c·I → emit 0-d scalar data; BE uses the "scalar" layout.
             op = BEllpack(
                 0, op.n, (np.arange(op.n),),
-                jnp.broadcast_to(jnp.asarray(op.data), (op.n,)),
+                jnp.asarray(op.data),
                 op.n, op.n, transposed=promote_transposed,
             )
         elif isinstance(op, Diagonal):

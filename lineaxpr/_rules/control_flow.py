@@ -140,9 +140,11 @@ def _select_n_rule(invals, traced, n, **params):
         t_idx = case_traced.index(True)
         t_case = cases[t_idx]
         if isinstance(t_case, ConstantDiagonal):
+            # CD = c·I — emit data as a 0-d scalar; BE infers the
+            # "scalar" layout and downstream sites broadcast on demand.
             t_case = BEllpack(
                 0, t_case.n, (np.arange(t_case.n),),
-                jnp.broadcast_to(jnp.asarray(t_case.data), (t_case.n,)),
+                jnp.asarray(t_case.data),
                 t_case.n, t_case.n,
             )
         elif isinstance(t_case, Diagonal):
@@ -176,7 +178,7 @@ def _select_n_rule(invals, traced, n, **params):
                 # data is always (*batch, nrows, k); pred broadcasts
                 # against the leading axes, add the k axis explicitly.
                 mask = (pred_slice == t_idx)[..., None]
-            new_values = jnp.where(mask, t_case.data,
+            new_values = jnp.where(mask, t_case.data_broadcast,
                                    jnp.zeros((), t_case.dtype))
             return BEllpack(
                 t_case.start_row, t_case.end_row, t_case.in_cols,
@@ -219,10 +221,12 @@ def _select_n_rule(invals, traced, n, **params):
             # select_n with bool pred: cases[0] when pred is False, cases[1] when True
             # (matching lax.select_n semantics for 2-case).
             if len(cases) == 2:
-                new_values = jnp.where(pred_b, cases[1].data, cases[0].data)
+                new_values = jnp.where(
+                    pred_b, cases[1].data_broadcast, cases[0].data_broadcast)
             else:
                 # N-way: use lax.select_n on stacked values.
-                stacked = jnp.stack([c.data for c in cases], axis=0)
+                stacked = jnp.stack(
+                    [c.data_broadcast for c in cases], axis=0)
                 new_values = lax.select_n(pred_b, *[stacked[i] for i in range(len(cases))])
             return BEllpack(
                 first.start_row, first.end_row, first.in_cols,

@@ -162,11 +162,17 @@ class BEllpack:
         we assert.
         """
         assert self.is_singleton_row()
-        # data shape: (1,) for k=1, (1, k) for k>=2; broadcast to
-        # (target_rows,) or (target_rows, k).
-        new_values = jnp.broadcast_to(
-            self.data, (target_rows,) + self.data.shape[1:]
-        )
+        # Tile preserves "every row identical". Row-uniform layouts
+        # (scalar / rows_equal) already encode that — keep the stored
+        # tensor and let `nrows` grow. Per-row layouts (cols_equal /
+        # full) need a real broadcast.
+        kind = self._data_layout_kind()
+        if kind in ("scalar", "rows_equal"):
+            new_values = self.data
+        elif kind == "cols_equal":
+            new_values = jnp.broadcast_to(self.data, (target_rows, 1))
+        else:
+            new_values = jnp.broadcast_to(self.data, (target_rows, self.k))
         new_in_cols: list[ColArr] = []
         for c in self.in_cols:
             if isinstance(c, np.ndarray):
@@ -189,6 +195,51 @@ class BEllpack:
     @property
     def dtype(self):
         return self.data.dtype
+
+    def _data_layout_kind(self) -> str:
+        """Classify `self.data`'s physical shape vs the logical
+        `(*batch, nrows, k)`. Returns one of:
+
+        - `'full'`     — `(*batch, nrows, k)`, every `(r, b)` distinct.
+        - `'rows_equal'` — `(*batch, 1, k)`, every row identical.
+        - `'cols_equal'` — `(*batch, nrows, 1)`, every col (band) identical.
+        - `'scalar'`   — `(*batch, 1, 1)` or `()`, single value for all
+                         `(r, b)` (broadcastable scalar).
+        """
+        if self.data.ndim == 0:
+            return "scalar"
+        nb = self.n_batch
+        tail = self.data.shape[nb:]
+        if tail == (self.nrows, self.k):
+            return "full"
+        if tail == (1, self.k):
+            return "rows_equal"
+        if tail == (self.nrows, 1):
+            return "cols_equal"
+        if tail == (1, 1):
+            return "scalar"
+        raise AssertionError(
+            f"unexpected BEllpack data shape {self.data.shape} for "
+            f"batch_shape={self.batch_shape}, nrows={self.nrows}, k={self.k}"
+        )
+
+    @property
+    def data_broadcast(self):
+        """Return `self.data` broadcast up to the canonical logical layout
+        `(*batch, nrows, k)`. A no-op when `data` is already full-shaped.
+
+        Use this in any arithmetic/scatter site that needs the full per-
+        `(r, b)` view; let the underlying `data` field stay compressed
+        when callers don't need the broadcast (cheaper to negate,
+        scale-scalar, transpose, etc., when the redundant axis is
+        absent).
+        """
+        kind = self._data_layout_kind()
+        if kind == "full":
+            return self.data
+        full_tail = (self.nrows, self.k)
+        target = self.batch_shape + full_tail
+        return jnp.broadcast_to(self.data, target)
 
     def todense(self):
         # K=1 retains the old single-scatter form (already optimal — no
@@ -220,12 +271,16 @@ class BEllpack:
         else:
             dense = jnp.zeros((self.out_size, self.in_size), self.dtype)
         k = self.k
+        # Broadcast compressed-data layouts up to `(nrows, k)` so the
+        # scatter sees one value per `(r, b)` slot. No-op when data is
+        # already full-shaped.
+        data_full = self.data_broadcast
         if k == 1:
             # Single-band fast path: avoid the (nrows, 1) cols_nk stack
             # that the k>=2 path constructs. Data is (nrows, 1) — flatten
             # to 1D for the single scatter.
             cols_b = self.in_cols[0]
-            data_1d = self.data[..., 0]
+            data_1d = data_full[..., 0]
             if isinstance(cols_b, np.ndarray) and (cols_b >= 0).all():
                 idx = ((cols_b, rows_1d) if self.transposed
                        else (rows_1d, cols_b))
@@ -257,7 +312,7 @@ class BEllpack:
             # (LUKSAN17LS-class).
             cols_flat = cols_nk.reshape(-1)
             rows_flat = rows_nk.reshape(-1)
-            data_flat = self.data.reshape(-1)
+            data_flat = data_full.reshape(-1)
             # Note: data is in (nrows, k) layout — flatten matches
             # cols_nk's flatten (row-major over nrows then k).
             if self.transposed:
@@ -265,7 +320,7 @@ class BEllpack:
             return dense.at[rows_flat, cols_flat].add(data_flat)
         mask = cols_nk >= 0
         safe_cols = jnp.where(mask, cols_nk, 0)
-        safe_vals = jnp.where(mask, self.data, jnp.zeros((), self.dtype))
+        safe_vals = jnp.where(mask, data_full, jnp.zeros((), self.dtype))
         idx = ((safe_cols, rows_nk) if self.transposed
                else (rows_nk, safe_cols))
         return dense.at[idx].add(safe_vals)
@@ -289,9 +344,12 @@ class BEllpack:
         batch_idx_arrays = batch_grids[:-1]
         row_idx = batch_grids[-1] + self.start_row
         nb_shape = self.batch_shape + (self.nrows,)
+        # See _todense_unbatched: broadcast compressed data to full
+        # `(*batch, nrows, k)` once for the scatter site.
+        data_full = self.data_broadcast
         if k == 1:
             cols_b = self.in_cols[0]
-            data_nb = self.data[..., 0]  # (*batch, nrows)
+            data_nb = data_full[..., 0]  # (*batch, nrows)
             if isinstance(cols_b, np.ndarray) and cols_b.ndim == 1:
                 cols_nd = np.broadcast_to(cols_b, nb_shape)
             else:
@@ -341,10 +399,10 @@ class BEllpack:
                 idx = (cols_ndk,) + batch_idx_k + (row_idx_k,)
             else:
                 idx = batch_idx_k + (row_idx_k, cols_ndk)
-            return out.at[idx].add(self.data)
+            return out.at[idx].add(data_full)
         mask = cols_ndk >= 0
         safe_cols = jnp.where(mask, cols_ndk, 0)
-        safe_vals = jnp.where(mask, self.data, jnp.zeros((), self.dtype))
+        safe_vals = jnp.where(mask, data_full, jnp.zeros((), self.dtype))
         if self.transposed:
             idx = (safe_cols,) + batch_idx_k + (row_idx_k,)
         else:
@@ -394,10 +452,18 @@ class BEllpack:
                            transposed=self.transposed)
         new_in_cols = tuple(_slice_col(c, lo, hi) for c in self.in_cols)
         # Slice values along the nrows axis (after batch dims).
-        if self.n_batch == 0:
+        # Row-uniform layouts (scalar / rows_equal) carry one value
+        # per row already — slicing rows just changes the BE's row
+        # range and leaves the stored tensor untouched.
+        kind = self._data_layout_kind()
+        if kind in ("scalar", "rows_equal"):
+            new_values = self.data
+        elif self.n_batch == 0:
             new_values = self.data[lo:hi]
         else:
-            new_values = self.data[(slice(None),) * self.n_batch + (slice(lo, hi),)]
+            new_values = self.data[
+                (slice(None),) * self.n_batch + (slice(lo, hi),)
+            ]
         return BEllpack(new_start + lo, new_end - trim_bottom,
                        new_in_cols, new_values,
                        new_out_size, self.in_size,
@@ -471,7 +537,14 @@ class BEllpack:
             # data is always (*batch, nrows, k); permute batch axes,
             # keep (nrows, k) trailing.
             val_perm = batch_perm + (nb, nb + 1)
-            new_values = jnp.transpose(self.data, val_perm)
+            # Scalar layout (0-d data) has no batch/nrows/k axes to
+            # permute — transpose is a no-op. Non-scalar layouts
+            # (rows_equal / cols_equal / full) all carry batch axes,
+            # so the structural permute preserves them.
+            if self.data.ndim == 0:
+                new_values = self.data
+            else:
+                new_values = jnp.transpose(self.data, val_perm)
             new_in_cols = tuple(
                 _transpose_col_batch(c, batch_perm) for c in self.in_cols
             )
@@ -489,7 +562,7 @@ class BEllpack:
         # data is always (*batch, nrows, k); pad nrows axis, transpose
         # over the structural axes plus the trailing k axis.
         val_pad = [(0, 0)] * nb + [(pad_before, pad_after), (0, 0)]
-        values_full = jnp.pad(self.data, val_pad)
+        values_full = jnp.pad(self.data_broadcast, val_pad)
         new_values = jnp.transpose(values_full, permutation + (nb + 1,))
 
         new_in_cols = tuple(
@@ -549,12 +622,20 @@ def _transpose_col_full(col, batch_shape, start_row, end_row, out_size,
 
 
 def _normalize_data(data, k: int, batch_shape=(), nrows=None):
-    """Coerce a user-supplied `data` into the canonical 2D layout
-    `(*batch_shape, nrows, k)`. The trailing `k` axis is always
-    present, even when `k == 1`.
+    """Coerce a user-supplied `data` into one of BEllpack's accepted
+    physical layouts. Logical view is always `(*batch_shape, nrows, k)`;
+    physical storage may compress redundant axes:
+
+      - full        `(*batch, nrows, k)` — every `(r, b)` distinct.
+      - rows_equal  `(*batch, 1, k)`     — every row identical.
+      - cols_equal  `(*batch, nrows, 1)` — every col (band) identical.
+      - scalar      `(*batch, 1, 1)` or `()` — single value for all `(r, b)`.
+
+    Compressed forms are stored as-is; consumers needing the full view
+    call `BEllpack.data_broadcast` (one `jnp.broadcast_to`).
 
     Accepts:
-      - `jnp.ndarray` of shape `(*batch, nrows, k)`.
+      - `jnp.ndarray` of any of the four physical shapes above.
       - 1D `(nrows,)` for unbatched k=1 — auto-expanded to `(nrows, 1)`.
       - `(*batch, nrows)` for batched k=1 — auto-expanded with a
         trailing 1.
@@ -566,15 +647,30 @@ def _normalize_data(data, k: int, batch_shape=(), nrows=None):
         # Each band has shape (*batch_shape, nrows) → stack on last axis.
         return jnp.stack([jnp.asarray(d) for d in data], axis=-1)
     arr = jnp.asarray(data)
+    if arr.ndim == 0:
+        return arr  # scalar layout
     # Auto-expand the legacy 1D-for-k=1 form so existing test fixtures
     # and rule outputs that still produce un-axis-extended data keep
     # working without ceremony.
     if k == 1 and arr.ndim == n_batch + 1:
         arr = arr[..., None]
-    assert arr.ndim == n_batch + 2 and arr.shape[-1] == k, (
-        f"k={k} with batch_shape={batch_shape} needs "
-        f"(*batch, nrows, k) data, got shape {arr.shape}"
+    assert arr.ndim == n_batch + 2, (
+        f"k={k} with batch_shape={batch_shape} needs `(*batch, nrows, k)` "
+        f"or a compressed variant; got shape {arr.shape}"
     )
+    if nrows is not None:
+        valid_tails = {(nrows, k), (1, k), (nrows, 1), (1, 1)}
+        tail = arr.shape[n_batch:]
+        assert tail in valid_tails, (
+            f"BEllpack data tail shape {tail} not one of "
+            f"{sorted(valid_tails)} for batch={batch_shape}, "
+            f"nrows={nrows}, k={k}"
+        )
+    else:
+        assert arr.shape[-1] in (k, 1), (
+            f"BEllpack data trailing dim must be `k` ({k}) or 1; "
+            f"got shape {arr.shape}"
+        )
     return arr
 
 
@@ -741,6 +837,9 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
     # trip whose `bcoo.transpose` emits an HLO index-permute op.
     rows_1d = np.arange(e.start_row, e.end_row)
     k = e.k
+    # BCOO has no compressed-data form — broadcast once up front so
+    # every downstream flatten/index path sees one value per (r, b).
+    e_data = e.data_broadcast
 
     def _stack(rows, cols, axis):
         # T=True wants cols first (V at axis 0 of BCOO indices); T=False
@@ -754,7 +853,7 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
     # k=1 fast path — single band; flatten the trailing 1 from data.
     if k == 1:
         cols_b = e.in_cols[0]
-        data_1d = e.data[..., 0]
+        data_1d = e_data[..., 0]
         if isinstance(cols_b, np.ndarray):
             if (cols_b >= 0).all():
                 indices = _stack(rows_1d, cols_b, axis=1)
@@ -813,7 +912,7 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
         # Static cols: always vectorize (any K, any nrows).
         rows_flat = np.concatenate([rows_1d] * k)
         cols_flat = np.concatenate(per_band_cols)
-        vals_flat = e.data.T.reshape(-1)
+        vals_flat = e_data.T.reshape(-1)
         mask = cols_flat >= 0
         if mask.all():
             indices = _stack(rows_flat, cols_flat, axis=1)
@@ -833,7 +932,7 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
             mask = cols_j >= 0
             rows_parts.append(jnp.asarray(rows_1d))
             cols_parts.append(jnp.where(mask, cols_j, 0))
-            vals_parts.append(jnp.where(mask, e.data[:, b],
+            vals_parts.append(jnp.where(mask, e_data[:, b],
                                         jnp.zeros((), e.dtype)))
         rows_flat = jnp.concatenate(rows_parts)
         cols_flat = jnp.concatenate(cols_parts)
@@ -847,7 +946,7 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
     # intermediate stack+reshape.
     rows_flat_np = np.concatenate([rows_1d] * k)
     cols_flat = jnp.concatenate(per_band_cols)             # band-major
-    vals_flat = e.data.T.reshape(-1)                     # band-major
+    vals_flat = e_data.T.reshape(-1)                     # band-major
     mask = cols_flat >= 0
     cols_safe = jnp.where(mask, cols_flat, 0)
     vals_safe = jnp.where(mask, vals_flat, jnp.zeros((), e.dtype))
@@ -880,6 +979,10 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
     """
     if e.n_batch == 0:
         return _ellpack_to_bcoo(e)
+    # Broadcast compressed-data layouts up to the canonical
+    # `(*batch, nrows, k)` once; all downstream `moveaxis/reshape`
+    # call sites need one value per `(r, b)`.
+    e_data = e.data_broadcast
     if e.transposed:
         # Direct fast path for static all-np cols: build the V-at-0
         # fully-sparse BCOO indices directly in numpy. Avoids the
@@ -924,7 +1027,7 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
             indices = indices_nd.reshape(nse_total, 2 + nb)
             # Values band-major to match cols (data is (*B, nrows, k)
             # uniformly; move k after batch and flatten with nrows).
-            vals_bb = jnp.moveaxis(e.data, -1, nb).reshape(
+            vals_bb = jnp.moveaxis(e_data, -1, nb).reshape(
                 B + (nrows_T * k,)
             )
             safe_vals = jnp.where(
@@ -983,7 +1086,7 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
             safe_cols = np.where(sentinel_mask, 0, cols_bb)
             # Values in band-major order to match `cols_bb`.
             nb = len(B)
-            vals_bb = jnp.moveaxis(e.data, -1, nb).reshape(
+            vals_bb = jnp.moveaxis(e_data, -1, nb).reshape(
                 B + (nrows * k,)
             )
             safe_vals = jnp.where(
@@ -1049,7 +1152,7 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
     )
     mask = cols_stacked >= 0
     safe_cols = jnp.where(mask, cols_stacked, 0)
-    safe_vals = jnp.where(mask, e.data, jnp.zeros((), e.dtype))
+    safe_vals = jnp.where(mask, e_data, jnp.zeros((), e.dtype))
     indices = jnp.stack(
         [rows_stacked.reshape(B + (nse,)),
          safe_cols.reshape(B + (nse,))],
@@ -1086,12 +1189,13 @@ def _(op, v):
         v_slice = v_arr
     else:
         v_slice = v_arr[op.start_row:op.end_row]
-    # values shape: (*batch, nrows) for k=1, (*batch, nrows, k) for k>=2.
-    # v_slice shape: (*batch, nrows). For k>=2 broadcast a trailing axis.
-    if op.data.ndim == op.n_batch + 1:  # k=1
-        scaled = v_slice * op.data
-    else:
-        scaled = v_slice[..., None] * op.data
+    # Logical data is `(*batch, nrows, k)`; broadcast `v_slice`
+    # `(*batch, nrows)` with a trailing 1 so the elementwise mul
+    # works against any compressed layout (scalar / rows_equal /
+    # cols_equal / full). Scalar/cols_equal inputs preserve their
+    # k-axis compression in the result; rows_equal × v_slice
+    # promotes to full (rows now differ).
+    scaled = v_slice[..., None] * op.data
     return BEllpack(op.start_row, op.end_row, op.in_cols,
                    scaled, op.out_size, op.in_size,
                    batch_shape=op.batch_shape, transposed=op.transposed)
@@ -1143,11 +1247,15 @@ def _(op, *, n, **params):
             out_start, out_limit = int(starts[-2]), int(limits[-2])
         batch_slicer = tuple(slice(int(s), int(e))
                              for s, e in zip(batch_starts, batch_limits))
-        # `op.data` has shape `(*batch, nrows)` for k=1 or
-        # `(*batch, nrows, k)` for k>=2 — same in both T flags. Slice
-        # the leading batch dims, leave the tail untouched.
-        tail = (slice(None),) * (op.data.ndim - op.n_batch)
-        new_values = op.data[batch_slicer + tail]
+        # Slice the leading batch dims; row/col axes (and the k axis)
+        # untouched. Scalar-layout data has no batch axes, so the slice
+        # is a no-op; rows_equal / cols_equal / full all carry the
+        # batch axes that the slice indexes.
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            tail = (slice(None),) * (op.data.ndim - op.n_batch)
+            new_values = op.data[batch_slicer + tail]
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if hasattr(c, "ndim") and c.ndim > 1:
@@ -1201,8 +1309,17 @@ def _(op, *, n, padding_value, **params):
         new_batch_shape = tuple(
             b + s + a for (b, a), s in zip(batch_pads, op.batch_shape)
         )
-        tail_pad = ((0, 0),) * (op.data.ndim - op.n_batch)
-        new_values = jnp.pad(op.data, batch_pads + tail_pad)
+        # Scalar-layout (0-d) data has no batch axes. Promote it to
+        # `(*batch, 1, 1)` (still "scalar" layout per `_data_layout_kind`)
+        # so the batch-pad indexes a real axis; padded batch slots get
+        # zero values, which is the semantic the structural pad expects
+        # (new batch positions don't contribute to the linop).
+        if op.data.ndim == 0:
+            shaped = jnp.broadcast_to(op.data, op.batch_shape + (1, 1))
+            new_values = jnp.pad(shaped, batch_pads + ((0, 0), (0, 0)))
+        else:
+            tail_pad = ((0, 0),) * (op.data.ndim - op.n_batch)
+            new_values = jnp.pad(op.data, batch_pads + tail_pad)
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if hasattr(c, "ndim") and c.ndim > 1:
@@ -1272,7 +1389,13 @@ def _(op, *, n, **params):
             and op.start_row == 0 and op.end_row == 1
             and dimensions == (op.n_batch + 1,)):
         B = int(np.prod(op.batch_shape))
-        new_values = op.data.reshape(B, op.k)
+        # Scalar (0-d) data: every (batch, row, band) entry shares one
+        # value. After collapsing batch into out the result is still
+        # all-equal — keep scalar layout.
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            new_values = op.data.reshape(B, op.k)
         new_in_cols: list[ColArr] = []
         ok = True
         for c in op.in_cols:
@@ -1303,7 +1426,11 @@ def _(op, *, n, **params):
             and op.start_row == 0 and op.end_row == 1
             and dimensions == (op.n_batch,)):
         B = int(np.prod(op.batch_shape))
-        new_values = op.data.reshape(B, op.k)
+        # See the T=True branch above for the scalar-layout rationale.
+        if op.data.ndim == 0:
+            new_values = op.data
+        else:
+            new_values = op.data.reshape(B, op.k)
         new_in_cols: list[ColArr] = []
         ok = True
         for c in op.in_cols:
@@ -1351,7 +1478,14 @@ def _(op, *, n, **params):
             # (*batch, nrows, [k]); the squeezed axis is at
             # position `batch_axis_in_shape` of data.
             data_axis = batch_axis_in_shape
-            new_data = jnp.squeeze(op.data, axis=data_axis)
+            # Scalar layout has no axes to squeeze (0-d stays 0-d
+            # regardless of which batch axis the rule drops). Other
+            # layouts carry the batch axes, so the squeeze applies
+            # directly without broadcasting up first.
+            if op.data.ndim == 0:
+                new_data = op.data
+            else:
+                new_data = jnp.squeeze(op.data, axis=data_axis)
             new_in_cols: list[ColArr] = []
             ok = True
             for c in op.in_cols:
@@ -1394,7 +1528,14 @@ def _(op, *, n, **params):
     if op.n_batch == 0 and dimensions == (0,):
         new_start = op.out_size - op.end_row
         new_end = op.out_size - op.start_row
-        new_values = jnp.flip(op.data, axis=0)
+        # Row-uniform layouts (scalar / rows_equal): reversing rows
+        # changes nothing in the stored tensor. Per-row layouts
+        # (cols_equal / full) need a real flip on axis 0.
+        kind = op._data_layout_kind()
+        if kind in ("scalar", "rows_equal"):
+            new_values = op.data
+        else:
+            new_values = jnp.flip(op.data, axis=0)
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if isinstance(c, np.ndarray):
@@ -1422,8 +1563,16 @@ def _bellpack_unbatch(bep):
     assert bep.n_batch >= 1, "use only when n_batch > 0"
     if bep.n_batch > 1:
         prod_B = int(np.prod(bep.batch_shape))
-        trailing = bep.data.shape[bep.n_batch:]
-        flat_values = bep.data.reshape((prod_B,) + trailing)
+        # Scalar layout: 0-d data is independent of batch rank, so the
+        # flatten is a no-op. Other layouts (rows_equal / cols_equal /
+        # full) all carry the n_batch leading axes that the reshape
+        # collapses; preserve their trailing-dim compression by
+        # reshaping the raw data.
+        if bep.data.ndim == 0:
+            flat_values = bep.data
+        else:
+            trailing = bep.data.shape[bep.n_batch:]
+            flat_values = bep.data.reshape((prod_B,) + trailing)
         flat_cols: list[ColArr] = []
         for c in bep.in_cols:
             if c.ndim == 1:
@@ -1438,11 +1587,16 @@ def _bellpack_unbatch(bep):
             transposed=bep.transposed,
         )
     B = bep.batch_shape[0]
+    # Scalar layout: every unbatched slice keeps the same 0-d value.
+    # All other layouts have the leading batch axis present, so
+    # `bep.data[b]` peels the slice while preserving any
+    # row/col-axis compression.
+    data_is_scalar = bep.data.ndim == 0
     result = []
     for b in range(B):
         in_cols_b = tuple(c[b] if hasattr(c, "ndim") and c.ndim >= 2 else c
                           for c in bep.in_cols)
-        values_b = bep.data[b]
+        values_b = bep.data if data_is_scalar else bep.data[b]
         result.append(BEllpack(
             start_row=bep.start_row, end_row=bep.end_row,
             in_cols=in_cols_b, data=values_b,

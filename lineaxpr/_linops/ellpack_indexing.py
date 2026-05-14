@@ -45,7 +45,7 @@ def _(op, *, n, start_indices, **params):
                 if not idx_static and isinstance(c_full, np.ndarray):
                     c_full = jnp.asarray(c_full)
                 new_in_cols.append(c_full[row_flat, col_flat].reshape(leading))
-            vals = op.data[row_flat, col_flat]
+            vals = op.data_broadcast[row_flat, col_flat]
             vals = vals.reshape(leading + (op.k,))
             return BEllpack(
                 start_row=0, end_row=new_out,
@@ -123,7 +123,7 @@ def _(op, *, n, start_indices, **params):
                 gathered = jnp.asarray(cr)[local_clipped].reshape(
                     batch_shape + (N,))
             new_in_cols.append(gathered)
-        vals = op.data[local_clipped].reshape(batch_shape + (N, op.k))
+        vals = op.data_broadcast[local_clipped].reshape(batch_shape + (N, op.k))
         if mask is not None:
             mask_r = mask.reshape(batch_shape + (N,))
             vals = jnp.where(mask_r[..., None], vals, 0)
@@ -239,8 +239,10 @@ def _be_build_via_scatter(updates, batched_perm, start, K, out_size):
     k_out = B * ep_k
 
     # Normalise data to (B, K, ep_k); prepend a size-1 batch axis when
-    # `updates` is unbatched.
-    data_b = updates.data if updates.n_batch == 1 else updates.data[None]
+    # `updates` is unbatched. Broadcast any compressed-data layout up
+    # so the (K, k_out) scatter sees one value per (k_src, k_idx).
+    data_b = (updates.data_broadcast if updates.n_batch == 1
+              else updates.data_broadcast[None])
     local_perm = batched_perm - start  # (B, K), values in [0, K)
 
     # Single scatter into the final (K, k_out) buffer. Each source entry
@@ -300,15 +302,21 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     k_out = B * dup * ep_k
 
     # Normalise data to (B, nrows, ep_k); prepend a size-1 batch axis
-    # when the updates BE is unbatched.
-    d2d = updates.data
+    # when the updates BE is unbatched. Compressed layouts that the
+    # general path's fancy-gather can't index directly get broadcast
+    # up — the B=1 dup=1 shortcut below handles scalar without this.
+    d2d = updates.data_broadcast
     data_b = d2d if updates.n_batch == 1 else d2d[None]
 
     # B=1, dup=1 special case (NCXU2-class unique-permutation scatter).
     # Skip the fancy-gather + transpose + reshape; just `data[perm]`.
     if B == 1 and dup == 1:
         perm = order_stack[0, :, 0]                          # (K,)
-        if updates.n_batch == 0:
+        # Scalar-layout updates: gathering rows of an all-equal tensor
+        # yields the same scalar; keep the 0-d storage.
+        if updates.data.ndim == 0:
+            new_data = updates.data
+        elif updates.n_batch == 0:
             new_data = updates.data[perm]                    # (K, ep_k)
         else:
             new_data = updates.data[0][perm]

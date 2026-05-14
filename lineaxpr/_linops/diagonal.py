@@ -183,10 +183,11 @@ def _(op, *, n, **params):
         stride = strides[0]
         cols = np.arange(s, e, stride)
         k_out = len(cols)
-        data_b = jnp.broadcast_to(jnp.asarray(op.data), (k_out,))
+        # CD = c·I — every gathered diag entry is `c`. Emit data as a
+        # 0-d scalar; downstream consumers broadcast via `data_broadcast`.
         return BEllpack(
             start_row=0, end_row=k_out,
-            in_cols=(cols,), data=data_b,
+            in_cols=(cols,), data=jnp.asarray(op.data),
             out_size=k_out, in_size=op.n,
         )
     # Axis-1-only slice: see Diagonal rule below for the V-at-0
@@ -199,10 +200,9 @@ def _(op, *, n, **params):
         n_cols = (e_in - s_in + stride_in - 1) // stride_in
         rows_for_cols = (s_in + np.arange(n_cols, dtype=np.intp)
                          * stride_in)
-        data = jnp.broadcast_to(jnp.asarray(op.data), (n_cols,))
         return BEllpack(
             start_row=0, end_row=n_cols,
-            in_cols=(rows_for_cols,), data=data,
+            in_cols=(rows_for_cols,), data=jnp.asarray(op.data),
             out_size=n_cols, in_size=op.n,
             transposed=True,
         )
@@ -288,9 +288,9 @@ def _(op, *, n, **params):
     # vmap(in_axes=0) where vmap rewrites rev's primal-axis index.
     if dimensions in ((0,), (1,)):
         cols = np.arange(op.n - 1, -1, -1, dtype=np.int64)
-        data = jnp.broadcast_to(jnp.asarray(op.data, dtype=op.dtype), (op.n,))
         return BEllpack(start_row=0, end_row=op.n,
-                        in_cols=(cols,), data=data,
+                        in_cols=(cols,),
+                        data=jnp.asarray(op.data, dtype=op.dtype),
                         out_size=op.n, in_size=op.n)
     return op
 
@@ -330,10 +330,9 @@ def _(op, *, n, **params):
         batch_shape = structural[:-1]
         nrows = structural[-1]
         flat_idx = np.arange(op.n).reshape(structural)
-        data = jnp.broadcast_to(jnp.asarray(op.data), structural)
         return BEllpack(
             start_row=0, end_row=nrows,
-            in_cols=(flat_idx,), data=data,
+            in_cols=(flat_idx,), data=jnp.asarray(op.data),
             out_size=nrows, in_size=op.n,
             batch_shape=batch_shape,
             transposed=True,
@@ -398,16 +397,15 @@ def _(op, *, n, **params):
         bcast_axis = broadcast_dimensions[0]
         leading_singletons = tuple(shape[:bcast_axis])
         trailing_singletons = tuple(shape[bcast_axis + 1:])
-        v = jnp.broadcast_to(jnp.asarray(op.data), (op.n,))
+        # CD = c·I → every entry of the broadcast diag is `c`. Store
+        # data as a 0-d scalar; data_broadcast handles the per-`(r, b)`
+        # view at consumer sites.
+        scalar = jnp.asarray(op.data)
         if not trailing_singletons:
             cols = (np.arange(op.n),)
-            new_values = jnp.broadcast_to(
-                v.reshape((1,) * len(leading_singletons) + (op.n,)),
-                leading_singletons + (op.n,),
-            )
             return BEllpack(
                 start_row=0, end_row=op.n,
-                in_cols=cols, data=new_values,
+                in_cols=cols, data=scalar,
                 out_size=op.n, in_size=op.n,
                 batch_shape=leading_singletons,
                 transposed=out_transposed,
@@ -418,14 +416,9 @@ def _(op, *, n, **params):
         )
         new_batch = leading_singletons + (op.n,) + trailing_singletons[:-1]
         cols_full = np.broadcast_to(cols_2d, new_batch).copy()
-        new_values = jnp.broadcast_to(
-            v.reshape((1,) * len(leading_singletons) + (op.n,)
-                       + (1,) * (len(trailing_singletons) - 1)),
-            new_batch,
-        ).reshape(new_batch + (1,))
         return BEllpack(
             start_row=0, end_row=1,
-            in_cols=(cols_full[..., None],), data=new_values,
+            in_cols=(cols_full[..., None],), data=scalar,
             out_size=1, in_size=op.n,
             batch_shape=new_batch,
             transposed=out_transposed,
@@ -552,19 +545,21 @@ def _(op, *, n, start_indices, **params):
     row_idx = start_indices[..., 0]
     batch_shape = tuple(row_idx.shape[:-1])
     N = row_idx.shape[-1]
-    vals = jnp.broadcast_to(jnp.asarray(op.data), batch_shape + (N,))
+    # CD = c·I — every gathered entry is `c`; data is a 0-d scalar
+    # (scalar layout in BE). Consumers broadcast via `data_broadcast`.
+    scalar = jnp.asarray(op.data)
     if point_gather_kept:
         return BEllpack(
             start_row=0, end_row=1,
             in_cols=(row_idx[..., None],),
-            data=vals[..., None],
+            data=scalar,
             out_size=1, in_size=op.n,
             batch_shape=batch_shape + (N,),
         )
     return BEllpack(
         start_row=0, end_row=N,
         in_cols=(row_idx,),
-        data=vals,
+        data=scalar,
         out_size=N, in_size=op.n,
         batch_shape=batch_shape,
         transposed=point_gather_v_collapsed_T,

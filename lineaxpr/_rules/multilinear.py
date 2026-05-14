@@ -100,7 +100,7 @@ def _be_dot_closure_matrix(be: BEllpack, M, c_be: int, c_M: int,
         eq = f"{letters}K,{ctr}->{remaining}K{ctr}"
     else:
         eq = f"{letters}K,{ctr}J->{remaining}JK{ctr}"
-    new_vals = jnp.einsum(eq, be.data, M_for_einsum)
+    new_vals = jnp.einsum(eq, be.data_broadcast, M_for_einsum)
     new_vals = new_vals.reshape(new_aval + (k_old * A,))
 
     out_be = BEllpack(
@@ -154,7 +154,7 @@ def _be_outer_product_vector(be: BEllpack, M):
 
     # Data: (*old_batch, old_out, k) → (*old_batch, old_out, M_free, k).
     # Scaled by cl[m]. Insert M_free axis between old_out and k.
-    new_data = be.data[..., None, :] * M[:, None]
+    new_data = be.data_broadcast[..., None, :] * M[:, None]
 
     # Cols: each band's cols broadcast across the new M_free dim.
     # Shape goes from (*old_batch, old_out) → (*new_batch, new_nrows) =
