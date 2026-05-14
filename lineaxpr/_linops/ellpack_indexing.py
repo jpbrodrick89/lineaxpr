@@ -293,22 +293,46 @@ def _be_build_via_scatter(updates, batched_perm, start, K, out_size):
     ep_k = updates.k
     k_out = B * ep_k
 
-    # Normalise data to (B, K, ep_k); prepend a size-1 batch axis when
-    # `updates` is unbatched. Broadcast any compressed-data layout up
-    # so the (K, k_out) scatter sees one value per (k_src, k_idx).
-    data_b = (updates.data_broadcast if updates.n_batch == 1
-              else updates.data_broadcast[None])
+    kind = updates._data_layout_kind()
     local_perm = batched_perm - start  # (B, K), values in [0, K)
 
-    # Single scatter into the final (K, k_out) buffer. Each source entry
-    # `data_b[b, k_src, k_idx]` writes to
-    # `new_data[local_perm[b, k_src], b * ep_k + k_idx]`. `col_idx`
-    # encodes the band-ordering (b outermost, k_idx inside) so the
-    # output bands line up the same way as `_be_build_from_order_stack`.
-    row_idx = local_perm[:, :, None]                       # (B, K, 1)
-    col_idx = jnp.arange(k_out).reshape(B, ep_k)           # band indices
-    new_data = (jnp.zeros((K, k_out), dtype=updates.data.dtype)
-                .at[row_idx, col_idx[:, None, :]].set(data_b))
+    # `batched_perm` is a unique permutation of [start, start+K) per
+    # batch, so the scatter touches every (K row × ep_k band) slot of
+    # the output buffer (per output band group b*ep_k..(b+1)*ep_k):
+    #   scalar  source → every output slot gets the same scalar; result
+    #                    stays 0-d scalar. No scatter needed.
+    #   rows_equal `(*B, 1, ep_k)` source → all source rows uniform;
+    #                    after scatter every output row of band
+    #                    `b*ep_k + k_idx` holds the constant per (b,
+    #                    k_idx). Output collapses to rows_equal
+    #                    `(1, k_out)`; one reshape, no scatter.
+    if kind == "scalar":
+        new_data = updates.data
+    elif kind == "rows_equal":
+        if updates.n_batch == 0:
+            # Unbatched (B=1): data is `(1, ep_k)`; output band layout
+            # is just `(1, ep_k=k_out)` — pass through.
+            new_data = updates.data
+        else:
+            # Batched: data shape `(B, 1, ep_k)`. Move the size-1 row
+            # axis to the front and flatten `(B, ep_k)` band-major:
+            # output band `b*ep_k + k_idx` = data[b, 0, k_idx].
+            new_data = updates.data.transpose(1, 0, 2).reshape(1, k_out)
+    else:
+        # Normalise data to (B, K, ep_k); prepend a size-1 batch axis
+        # when `updates` is unbatched.
+        data_b = (updates.data_broadcast if updates.n_batch == 1
+                  else updates.data_broadcast[None])
+
+        # Single scatter into the final (K, k_out) buffer. Each source
+        # entry `data_b[b, k_src, k_idx]` writes to
+        # `new_data[local_perm[b, k_src], b * ep_k + k_idx]`. `col_idx`
+        # encodes the band-ordering (b outermost, k_idx inside) so the
+        # output bands line up the same way as `_be_build_from_order_stack`.
+        row_idx = local_perm[:, :, None]                       # (B, K, 1)
+        col_idx = jnp.arange(k_out).reshape(B, ep_k)           # band indices
+        new_data = (jnp.zeros((K, k_out), dtype=updates.data.dtype)
+                    .at[row_idx, col_idx[:, None, :]].set(data_b))
 
     # in_cols: B * ep_k bands. Traced fallback — emit jnp scatter that
     # supports both np.ndarray (preserved as concrete) and Tracer cols.
@@ -355,18 +379,22 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     B, K, dup = order_stack.shape
     ep_k = updates.k
     k_out = B * dup * ep_k
+    kind = updates._data_layout_kind()
 
-    # Scalar (0-d) updates data: every (b, r, band) holds the same
-    # value, so the fancy-gather + transpose + reshape collapses to
-    # a no-op. The output BE has nrows=K, k=B*dup*ep_k — scalar
-    # layout (0-d) covers all `(r, band)` slots in that shape too.
-    # Defer broadcast cost only when we actually need it.
-    if updates.data.ndim == 0:
-        data_b = None  # unused on the scalar path
+    # Row-uniform layouts (scalar / rows_equal): the per-row gather
+    # `data_b[batch_idx, order_stack]` returns a constant across the
+    # output K row axis, so the transpose+reshape collapses to a
+    # band-permutation only — no scatter/gather on data.
+    if kind == "scalar":
+        data_b = None  # unused
+    elif kind == "rows_equal":
+        # data shape is `(1, ep_k)` (unbatched) or `(*B_be, 1, ep_k)`
+        # (batched). Output band `(b*dup + d)*ep_k + k_idx` =
+        # source band `k_idx` of source batch `b` regardless of d.
+        data_b = None  # general path special-cases this
     else:
-        # Compressed (non-scalar) layouts that the general path's
-        # fancy-gather can't index directly get broadcast up — the
-        # B=1 dup=1 shortcut below handles scalar without this.
+        # cols_equal / full: the per-row gather is meaningful; broadcast
+        # up to `(B, K_logical, ep_k)` so the fancy-gather can index it.
         d2d = updates.data_broadcast
         data_b = d2d if updates.n_batch == 1 else d2d[None]
 
@@ -374,10 +402,16 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
     # Skip the fancy-gather + transpose + reshape; just `data[perm]`.
     if B == 1 and dup == 1:
         perm = order_stack[0, :, 0]                          # (K,)
-        # Scalar-layout updates: gathering rows of an all-equal tensor
-        # yields the same scalar; keep the 0-d storage.
-        if updates.data.ndim == 0:
+        if kind == "scalar":
+            # All entries the same → gathered rows are the same value.
             new_data = updates.data
+        elif kind == "rows_equal":
+            # Every row of the source is identical; the output is k_out
+            # = ep_k bands at K rows, but rows still uniform → stay
+            # rows_equal `(1, ep_k)`. Peel a leading batch axis if
+            # `updates` is batched (B=1 here means the single batch).
+            new_data = (updates.data if updates.n_batch == 0
+                        else updates.data[0])
         elif updates.n_batch == 0:
             new_data = updates.data[perm]                    # (K, ep_k)
         else:
@@ -395,11 +429,28 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
         )
 
     # General path: one fancy-gather → transpose+flatten band dims.
-    if updates.data.ndim == 0:
+    if kind == "scalar":
         # Scalar-layout fast path: nothing to gather.
         new_data = updates.data
+    elif kind == "rows_equal":
+        # Row-uniform source → output is rows_equal `(1, k_out)`.
+        # Output band `(b*dup + d)*ep_k + k_idx` = `updates.data[b, 0,
+        # k_idx]` (or `updates.data[0, k_idx]` if unbatched). Tile
+        # along the `dup` axis and flatten `(b, d, k_idx)` band-major.
+        if updates.n_batch == 0:
+            # data shape `(1, ep_k)` (B implicitly 1). Output bands
+            # `d*ep_k + k_idx` → tile data along d.
+            new_data = jnp.tile(updates.data, (1, dup))         # (1, dup*ep_k)
+        else:
+            # data shape `(B, 1, ep_k)` → permute to `(1, B, ep_k)`,
+            # broadcast a `dup` axis, flatten to `(1, B*dup*ep_k)`.
+            base = jnp.transpose(updates.data, (1, 0, 2))       # (1, B, ep_k)
+            tiled = jnp.broadcast_to(
+                base[:, :, None, :], (1, B, dup, ep_k)
+            )
+            new_data = tiled.reshape(1, k_out)
     else:
-        assert data_b is not None  # narrowed by ndim branch above
+        assert data_b is not None  # narrowed by kind above
         batch_idx = jnp.arange(B)[:, None, None]
         gathered = data_b[batch_idx, order_stack]  # (B, K, dup, ep_k)
         new_data = gathered.transpose(1, 0, 2, 3).reshape(K, k_out)
