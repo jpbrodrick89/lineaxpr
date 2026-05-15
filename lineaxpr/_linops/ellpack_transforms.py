@@ -861,7 +861,7 @@ def _reduce_sum_batched_be(op, n):
     B_total = int(np.prod(op.batch_shape))
     k_total = B_total * op.k
     if (k_total < op.in_size
-            and all(hasattr(c, "ndim") and c.ndim == 1 + n_batch
+            and all(isinstance(c, np.ndarray) and c.ndim == 1 + n_batch
                     for c in in_cols)):
         # Flatten leading batch axes for data and cols when n_batch>1.
         if n_batch == 1:
@@ -872,27 +872,46 @@ def _reduce_sum_batched_be(op, n):
                 (B_total, op.nrows, op.k))
             flat_cols = tuple(c.reshape((B_total, op.nrows))
                               for c in in_cols)
-        # data: (B, nrows, K) → (nrows, B*K) with output index b*K+band.
-        # Match canonical's emission (concat of per-slice (nrows, K)
-        # tensors along the band axis) so XLA produces identical
-        # layout to the fallback path.
-        new_data = jnp.concatenate(
-            [flat_data[b] for b in range(B_total)], axis=-1
-        )
-        # cols: B * K entries, outer b, inner band — matches canonical's
-        # `tuple(c for v in vals for c in v.in_cols)` ordering.
-        new_in_cols = tuple(
-            flat_cols[band][b]
-            for b in range(B_total)
-            for band in range(op.k)
-        )
-        return BEllpack(
-            op.start_row, op.end_row,
-            new_in_cols, new_data,
-            op.out_size, op.in_size,
-            batch_shape=(),
-            transposed=op.transposed,
-        )
+        # Uniqueness gate: only fire fast path when every (slice, band)
+        # cols entry is distinct. If any pair shares cols,
+        # `_add_be_dedup` in canonical would have folded them and
+        # reduced k below our k_total — so fall through. Hash by
+        # `tobytes()` (cols are static np here).
+        seen: set[bytes] = set()
+        all_unique = True
+        for c in flat_cols:
+            for b in range(B_total):
+                key = c[b].tobytes()
+                if key in seen:
+                    all_unique = False
+                    break
+                seen.add(key)
+            if not all_unique:
+                break
+        if all_unique:
+            # data: (B, nrows, K) → (nrows, B*K) with output index
+            # b*K+band. Match canonical's emission (concat of per-slice
+            # (nrows, K) tensors along the band axis) so XLA produces
+            # identical layout to the fallback path.
+            new_data = jnp.concatenate(
+                [flat_data[b] for b in range(B_total)], axis=-1
+            )
+            # cols: B * K entries, outer b, inner band — matches
+            # canonical's `tuple(c for v in vals for c in v.in_cols)`
+            # ordering.
+            new_in_cols = tuple(
+                flat_cols[band][b]
+                for b in range(B_total)
+                for band in range(op.k)
+            )
+            return BEllpack(
+                op.start_row, op.end_row,
+                new_in_cols, new_data,
+                op.out_size, op.in_size,
+                batch_shape=(),
+                transposed=op.transposed,
+            )
+        # Fall through to canonical — dedup may shrink k_total.
 
     # 2. Canonical fallback.
     slices = list(_bellpack_unbatch(op))
