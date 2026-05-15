@@ -818,27 +818,40 @@ def _reduce_sum_batched_be(op, n):
        * all-per-batch bands, sparse widen — every `in_cols[b]` is
          per-batch (`ndim == 1 + n_batch`) and `B_total * k <
          in_size` so the widened result stays sparse → emit unbatched
-         BE_T with `(nrows, B_total * k)` data and exploded cols.
-       * (future) all-per-batch bands, T=True densify shortcut.
+         BE with `(nrows, B_total * k)` data and exploded cols. Fires
+         for static AND traced cols (canonical's `_add_be_dedup`
+         can't fold traced cols either, so uniqueness check is
+         skipped optimistically for the traced case).
     2. Canonical fallback: unbatch into N slices, send through N-ary
        `_add_rule_canonical` (flip-canonical-reorient for T=True).
+       Used for the dense-widen case (k_total >= in_size) until we
+       find a direct-scatter chain that matches canonical's XLA
+       kernel choice — see memory project_dense_widen_scatter_layout
+       _sensitivity.
     """
     assert op.n_batch >= 1
     n_batch = op.n_batch
     axes_t = tuple(range(n_batch))
 
     # Normalize any static 2D-batch-uniform col to 1D so the fast
-    # paths' ndim-based gates classify it correctly. This is a
-    # downstream cleanup of an upstream-rule code smell: a rule that
-    # emits a `(*batch, nrows)` static col with batch-axis duplicates
-    # should have emitted `(nrows,)` directly. Until those rules are
-    # audited, collapse here.
+    # paths' ndim-based gates classify it correctly. Code smell: a
+    # rule upstream emitted a `(*batch, nrows)` static col with
+    # batch-axis duplicates instead of `(nrows,)` directly (origin
+    # traced to `_transpose_col_full`'s broadcast-then-permute path,
+    # see memory `project-2d-uniform-cols-origin`). Until those
+    # rules are audited, collapse here. Operates on static cols
+    # (np or concrete jax) — traced cols can't be checked.
     def _collapse_uniform(c):
-        if not isinstance(c, np.ndarray) or c.ndim != 1 + n_batch:
+        if not _is_static_col(c) or c.ndim != 1 + n_batch:
             return c
-        head = c.reshape(-1, c.shape[-1])
-        if head.shape[0] <= 1 or np.all(head == head[0]):
-            return head[0] if head.shape[0] else c
+        if isinstance(c, np.ndarray):
+            head = c.reshape(-1, c.shape[-1])
+            if head.shape[0] <= 1 or np.all(head == head[0]):
+                return head[0] if head.shape[0] else c
+        else:  # concrete jax.Array
+            head = c.reshape(-1, c.shape[-1])
+            if head.shape[0] <= 1 or bool((head == head[0]).all()):
+                return head[0] if head.shape[0] else c
         return c
     in_cols = tuple(_collapse_uniform(c) for c in op.in_cols)
 
@@ -853,53 +866,62 @@ def _reduce_sum_batched_be(op, n):
             transposed=op.transposed,
         )
 
-    # 1b. All-per-batch bands, sparse widen. Every band's cols are
-    #     per-batch ndarray `(*batch, nrows)`, and the widened band
-    #     count `B_total * op.k` stays under `in_size` so the result
-    #     remains worth keeping as BE. Emit directly without unbatch
-    #     / flip / canonical / reorient.
+    # 1b/c gate: every band is per-batch (ndim matches *batch + nrows).
+    # Works for both static (np ndarray, concrete jax.Array) and
+    # traced (DynamicJaxprTracer) cols — they all expose `.ndim`.
     B_total = int(np.prod(op.batch_shape))
     k_total = B_total * op.k
-    if (k_total < op.in_size
-            and all(isinstance(c, np.ndarray) and c.ndim == 1 + n_batch
-                    for c in in_cols)):
-        # Cols indexed by flattened batch (B_total, nrows). Reshape
-        # is a static view — no HLO. Used both by the uniqueness
-        # check and the per-(b, band) col emission.
+    all_per_batch = all(
+        hasattr(c, "ndim") and c.ndim == 1 + n_batch
+        for c in in_cols
+    )
+
+    # 1b. All-per-batch bands, sparse widen. `k_total < in_size` →
+    #     widened result stays sparse. Emit unbatched BE directly.
+    if all_per_batch and k_total < op.in_size:
+        # Cols indexed by flattened batch (B_total, nrows). For static
+        # np this is a view (no HLO). For traced jnp it's a reshape op.
         flat_cols = (in_cols if n_batch == 1
                      else tuple(c.reshape((B_total, op.nrows))
                                 for c in in_cols))
-        # Uniqueness gate: only fire fast path when every (slice, band)
-        # cols entry is distinct. If any pair shares cols,
-        # `_add_be_dedup` in canonical would have folded them and
-        # reduced k below our k_total — so fall through. Hash by
-        # `tobytes()` (cols are static np here).
-        seen: set[bytes] = set()
-        all_unique = True
-        for c in flat_cols:
-            for b in range(B_total):
-                key = c[b].tobytes()
-                if key in seen:
-                    all_unique = False
+        # Uniqueness gate: only meaningful for static cols (traced
+        # cols can't be hashed, AND canonical's `_add_be_dedup` can't
+        # collapse them either — so fire fast path optimistically).
+        if all(_is_static_col(c) for c in flat_cols):
+            seen: set[bytes] = set()
+            all_unique = True
+            for c in flat_cols:
+                for b in range(B_total):
+                    key = (c[b].tobytes() if isinstance(c[b], np.ndarray)
+                           else bytes(np.asarray(c[b])))
+                    if key in seen:
+                        all_unique = False
+                        break
+                    seen.add(key)
+                if not all_unique:
                     break
-                seen.add(key)
-            if not all_unique:
-                break
+        else:
+            all_unique = True
         if all_unique:
-            # data: `(*batch, nrows, K) → (nrows, B_total * K)` with
-            # output index `b_total*K + band`. Single `lax.reshape`
-            # with `dimensions=` fuses (i) the batch-axes flatten,
-            # (ii) the transpose putting nrows first, and (iii) the
-            # `(B_total, K) → B_total*K` flatten — one HLO primitive.
-            # Permutation: nrows-axis first, then all batch axes in
-            # order, then the band axis.
-            dims = (n_batch,) + tuple(range(n_batch)) + (n_batch + 1,)
-            new_data = lax.reshape(
-                op.data_broadcast, (op.nrows, k_total), dimensions=dims
-            )
-            # cols: B_total * K entries, outer b inner band — matches
-            # canonical's `tuple(c for v in vals for c in v.in_cols)`
-            # ordering.
+            # data: `(*batch, nrows, K) → (nrows, B_total * K)`.
+            # Static cols: single `lax.reshape` fuses the batch-
+            # flatten + transpose + band-flatten into one primitive.
+            # Traced cols (SPARSINE-class): canonical-style concat of
+            # per-batch slabs along the band axis compiles to a
+            # faster downstream scatter than the lax.reshape form.
+            if all(_is_static_col(c) for c in flat_cols):
+                dims = (n_batch,) + tuple(range(n_batch)) + (n_batch + 1,)
+                new_data = lax.reshape(
+                    op.data_broadcast, (op.nrows, k_total),
+                    dimensions=dims,
+                )
+            else:
+                flat_data = (op.data_broadcast if n_batch == 1
+                             else op.data_broadcast.reshape(
+                                 (B_total, op.nrows, op.k)))
+                new_data = jnp.concatenate(
+                    [flat_data[b] for b in range(B_total)], axis=-1
+                )
             new_in_cols = tuple(
                 flat_cols[band][b]
                 for b in range(B_total)
@@ -913,6 +935,7 @@ def _reduce_sum_batched_be(op, n):
                 transposed=op.transposed,
             )
         # Fall through to canonical — dedup may shrink k_total.
+
 
     # 2. Canonical fallback.
     slices = list(_bellpack_unbatch(op))
