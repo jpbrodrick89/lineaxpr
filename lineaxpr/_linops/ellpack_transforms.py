@@ -911,14 +911,32 @@ def _reduce_sum_batched_be(op, n):
             all_unique = True
         if all_unique:
             # data: `(*batch, nrows, K) → (nrows, B_total * K)`.
-            # Single `lax.reshape(dimensions=...)` fuses the batch-
-            # flatten + nrows-first transpose + band-flatten into
-            # one primitive.
-            dims = (n_batch,) + tuple(range(n_batch)) + (n_batch + 1,)
-            new_data = lax.reshape(
-                op.data_broadcast, (op.nrows, k_total),
-                dimensions=dims,
-            )
+            # Layout choice tracks col staticness. Hypothesis on
+            # why: when cols are traced, both data and cols flow
+            # as HLO ops into the downstream consumer (widened
+            # BE's todense / further reduce / etc.) and XLA's
+            # fusion of `(data layout + traced col slice ops)`
+            # prefers the canonical-style `jnp.concatenate` form.
+            # When cols are static, they're baked constants — data
+            # strides don't interact with anything traced
+            # downstream, so the single-primitive
+            # `lax.reshape(dimensions=...)` wins (PENALTY3 ECF ON
+            # -70µs, HILBERTB 3×). ECF-independent: the gate
+            # depends only on col type, not on whether constants
+            # are eagerly folded.
+            if all(_is_static_col(c) for c in flat_cols):
+                dims = (n_batch,) + tuple(range(n_batch)) + (n_batch + 1,)
+                new_data = lax.reshape(
+                    op.data_broadcast, (op.nrows, k_total),
+                    dimensions=dims,
+                )
+            else:
+                flat_data = (op.data_broadcast if n_batch == 1
+                             else op.data_broadcast.reshape(
+                                 (B_total, op.nrows, op.k)))
+                new_data = jnp.concatenate(
+                    [flat_data[b] for b in range(B_total)], axis=-1
+                )
             new_in_cols = tuple(
                 flat_cols[band][b]
                 for b in range(B_total)
