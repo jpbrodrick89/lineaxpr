@@ -403,6 +403,24 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
             # `updates` is batched (B=1 here means the single batch).
             new_data = (updates.data if updates.n_batch == 0
                         else updates.data[0])
+        elif kind == "cols_equal":
+            # Squeeze trailing 1-axis BEFORE the gather so JAX emits a
+            # 1D `slice_sizes=(1,)` gather instead of 2D `(1, 1)`. The
+            # 2D form on a `(nrows, 1)` operand causes XLA to fold the
+            # gather into upstream fusions (giant single-kernel pattern),
+            # measured 2x slowdown on NCXU2-class chains under ECF.
+            # 1D gather sits in its own fusion, matching analytical
+            # `d_s[perm]`-style performance. `perm` is a permutation in
+            # `[0, K)` by construction → `unique_indices=True` and
+            # `wrap_negative_indices=False` (all non-negative).
+            data_1d = jnp.squeeze(
+                updates.data if updates.n_batch == 0 else updates.data[0],
+                axis=-1,
+            )                                                  # (nrows,)
+            new_data = data_1d.at[perm].get(
+                unique_indices=True,
+                wrap_negative_indices=False,
+            )[:, None]                                         # (K, 1)
         elif updates.n_batch == 0:
             new_data = updates.data[perm]                    # (K, ep_k)
         else:

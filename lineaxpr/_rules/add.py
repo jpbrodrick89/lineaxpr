@@ -61,38 +61,43 @@ BELLPACK_DEDUP_VECTORISED_MIN = int(
 # ---------------------------------------------------------------------------
 
 def _cols_equal(a, b) -> bool:
-    """Structural equality test for BEllpack ColArr (np.ndarray only).
+    """Structural equality test for BEllpack ColArr.
 
-    Conservative: returns False for traced jnp arrays (can't compare at
-    trace time). The caller falls back to band concat, which is correct
-    just wider than necessary.
+    Recognises three cases:
+      * Two `np.ndarray`s: value-equal via `np.array_equal`.
+      * Two concrete `jax.Array`s (not Tracers): cast to numpy and
+        value-equal. ECF-folded constants land here.
+      * Two `jax.core.Tracer`s: same Python object (`is`). Conservative;
+        same object guarantees runtime values match.
 
-    We INTENTIONALLY don't extend this to concrete jax.Array (even
-    though it would be safe at trace time) — see the perfect_match
-    investigation. Letting the `same_cols` fast path fire for concrete
-    jax.Array cols collapses the dedup-add into a single data-sum,
-    which then causes XLA's fusion to merge the cos-chain into the
-    downstream gather as a `broadcast(scalar, (n, K)) → gather(slice
-    1×K)` pattern. The gather pulls K identical values per position,
-    doing K× the work — measured +20-54% regression on NCXU2 at
-    n=2000-6200 despite a "cleaner" jaxpr.
+    Historical context (parked → re-enabled): extending this to
+    concrete jax.Array previously caused a 2× regression on NCXU2-class
+    chains under `EAGER_CONSTANT_FOLDING=1`. The mechanism:
+    `same_cols` dedup collapses operands into a single data-sum →
+    cleaner jaxpr → XLA fuses the entire cos-chain INCLUDING the
+    downstream `slice_sizes=(1, 1)` gather on the cols_equal `(n, 1)`
+    data into one giant kernel. The single-kernel pattern can't
+    parallelise the gather's read of d_s from upstream cos output,
+    serialising what would otherwise be 4-5 small parallel fusions.
 
-    Phase D re-investigation (current branch): with Phases A-C in
-    place we hoped the residual broadcast sites would be eliminated
-    and this gate could safely fire on tracers/concrete-jax. Re-tested
-    the extension (both `a is b` for tracers and value-comparison
-    for concretes) and confirmed the regression mode still fires:
-    walker_only improves (jaxpr 23→15 eqns) but bcoo_hessian
-    (runtime-primal) regresses 60-90% at production n. The broadcast
-    leaks through `_ellpack_to_bcoo`'s `(n, 1) → (n, k)` materialisation
-    plus the JAX-emitted `linearize(grad(f))` residual chain that
-    chains squeeze+broadcast pairs the walker passes through. Closing
-    those requires either a jaxpr DCE pre-pass or extending the BE
-    layout taxonomy (diag-aligned data). Until then, leave this
-    gate as np-only.
+    Fixed by the companion change in `_be_build_from_order_stack`'s
+    B=1/dup=1 fast path: for `cols_equal` updates, squeeze the
+    trailing 1-axis BEFORE the gather so JAX emits a 1D
+    `slice_sizes=(1,)` gather (which XLA keeps in its own fusion)
+    rather than a 2D `(1, 1)` gather (which XLA folds into the
+    upstream fusion). With that fix, ext-ON is uniformly competitive
+    or faster than ext-OFF.
     """
     if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
         return a.shape == b.shape and np.array_equal(a, b)
+    a_traced = isinstance(a, jax.core.Tracer)
+    b_traced = isinstance(b, jax.core.Tracer)
+    if a_traced and b_traced:
+        return a is b
+    if not a_traced and not b_traced:
+        a_np = a if isinstance(a, np.ndarray) else np.asarray(a)
+        b_np = b if isinstance(b, np.ndarray) else np.asarray(b)
+        return a_np.shape == b_np.shape and np.array_equal(a_np, b_np)
     return False
 
 
