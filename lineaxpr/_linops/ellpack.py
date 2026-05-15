@@ -12,6 +12,24 @@ from jax.experimental import sparse
 # constant, allows compile-time sentinel filtering) or a traced JAX array.
 ColArr = np.ndarray | jax.Array
 
+
+def _is_static_col(c) -> bool:
+    """True iff `c` carries trace-time-known values.
+
+    Matches np.ndarray AND concrete (non-Tracer) jax.Array. The two share
+    enough of the Array API (shape, indexing, comparisons, .all/.any,
+    .reshape, .ndim) that most "static fast path" branches can operate on
+    either without forcing host-device conversion. Use this in preference
+    to `isinstance(c, np.ndarray)` for "do we know this at trace time?"
+    questions. Reserve the bare np.ndarray check for sites that genuinely
+    need np-only API (e.g. `.tobytes()` for dedup hashing).
+    """
+    if isinstance(c, np.ndarray):
+        return True
+    if isinstance(c, jax.Array) and not isinstance(c, jax.core.Tracer):
+        return True
+    return False
+
 from .base import (
     pad_op,
     replace_slots,
@@ -991,7 +1009,17 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
         # forces a runtime `concatenate` of indices in HLO. With
         # static np indices the whole BCOO indices array becomes a
         # baked HLO constant — matches main's behaviour.
-        all_static_T = all(isinstance(c, np.ndarray) for c in e.in_cols)
+        # Pre-convert concrete jax.Array cols to np (D→H once per col
+        # on GPU) — unlocks the static fast path when cols arrive as
+        # concrete-jax from upstream rules. Mirrors the same trick
+        # applied to the unbatched path at this file's `~line 920`.
+        e_in_cols_np = tuple(
+            np.asarray(c) if (_is_static_col(c)
+                              and not isinstance(c, np.ndarray))
+            else c
+            for c in e.in_cols
+        )
+        all_static_T = all(isinstance(c, np.ndarray) for c in e_in_cols_np)
         if all_static_T:
             B = e.batch_shape
             nrows_T = e.end_row - e.start_row
@@ -1001,7 +1029,7 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
             # band-major into (*B, nrows*k).
             per_band_full = [
                 np.broadcast_to(c, B + (nrows_T,)) if c.ndim == 1 else c
-                for c in e.in_cols
+                for c in e_in_cols_np
             ]
             cols_bb = np.concatenate(per_band_full, axis=-1)
             rows_bb = np.broadcast_to(
@@ -1047,7 +1075,12 @@ def _ellpack_to_bcoo_batched(e: "BEllpack") -> sparse.BCOO:
     k = e.k
     rows_1d = np.arange(e.start_row, e.end_row)
 
-    per_band = list(e.in_cols)
+    per_band = [
+        np.asarray(c) if (_is_static_col(c)
+                          and not isinstance(c, np.ndarray))
+        else c
+        for c in e.in_cols
+    ]
     all_static = all(isinstance(c, np.ndarray) for c in per_band)
     # (debug hook removed; see git blame if you need to re-instrument)
 

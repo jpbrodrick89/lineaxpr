@@ -17,6 +17,7 @@ from .._linops import (
     ConstantDiagonal,
     Diagonal,
     _bcoo_concat,
+    _is_static_col,
     replace_slots,
 )
 from .promote import promote_formats
@@ -297,8 +298,11 @@ def _add_be_dedup(vals, first, n):
     K_total = sum(v.k for v in vals)
 
     def _col_key(c):
-        if isinstance(c, np.ndarray):
-            return ("np", c.shape, c.tobytes())
+        if _is_static_col(c):
+            # Concrete jax.Array → np.asarray for `.tobytes()`. D→H once
+            # per col on GPU; lets dedup also fire across concrete-jax cols.
+            cn = c if isinstance(c, np.ndarray) else np.asarray(c)
+            return ("np", cn.shape, cn.tobytes())
         if isinstance(c, slice):
             return ("slc", c.start, c.stop, c.step)
         return ("id", id(c))  # traced — won't group
@@ -599,8 +603,9 @@ def _(a, b, n):
             # which have many duplicate cols across operands.)
             if K_total >= a.in_size:
                 def _col_key(c):
-                    if isinstance(c, np.ndarray):
-                        return ("np", c.shape, c.tobytes())
+                    if _is_static_col(c):
+                        cn = c if isinstance(c, np.ndarray) else np.asarray(c)
+                        return ("np", cn.shape, cn.tobytes())
                     if isinstance(c, slice):
                         return ("slc", c.start, c.stop, c.step)
                     return ("id", id(c))

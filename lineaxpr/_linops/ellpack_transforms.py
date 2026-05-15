@@ -17,7 +17,7 @@ from .base import (
     reshape_op,
 )
 from .dense import _bid_with_extra_batch
-from .ellpack import BEllpack, _bellpack_unbatch, ColArr
+from .ellpack import BEllpack, _bellpack_unbatch, _is_static_col, ColArr
 
 
 # ---------------------------------------------------------------------------
@@ -887,8 +887,9 @@ def _(op, *, n, **params):
             new_values = op.data_broadcast.reshape(B, O * K)
 
             def _col_key(c):
-                if isinstance(c, np.ndarray):
-                    return ("np", c.shape, c.tobytes())
+                if _is_static_col(c):
+                    cn = c if isinstance(c, np.ndarray) else np.asarray(c)
+                    return ("np", cn.shape, cn.tobytes())
                 if isinstance(c, slice):
                     return ("slc", c.start, c.stop, c.step)
                 return ("id", id(c))
