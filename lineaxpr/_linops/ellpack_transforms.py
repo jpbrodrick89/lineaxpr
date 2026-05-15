@@ -863,15 +863,12 @@ def _reduce_sum_batched_be(op, n):
     if (k_total < op.in_size
             and all(isinstance(c, np.ndarray) and c.ndim == 1 + n_batch
                     for c in in_cols)):
-        # Flatten leading batch axes for data and cols when n_batch>1.
-        if n_batch == 1:
-            flat_data = op.data_broadcast            # (B, nrows, K)
-            flat_cols = in_cols                      # K × (B, nrows)
-        else:
-            flat_data = op.data_broadcast.reshape(
-                (B_total, op.nrows, op.k))
-            flat_cols = tuple(c.reshape((B_total, op.nrows))
-                              for c in in_cols)
+        # Cols indexed by flattened batch (B_total, nrows). Reshape
+        # is a static view — no HLO. Used both by the uniqueness
+        # check and the per-(b, band) col emission.
+        flat_cols = (in_cols if n_batch == 1
+                     else tuple(c.reshape((B_total, op.nrows))
+                                for c in in_cols))
         # Uniqueness gate: only fire fast path when every (slice, band)
         # cols entry is distinct. If any pair shares cols,
         # `_add_be_dedup` in canonical would have folded them and
@@ -889,14 +886,18 @@ def _reduce_sum_batched_be(op, n):
             if not all_unique:
                 break
         if all_unique:
-            # data: (B, nrows, K) → (nrows, B*K) with output index
-            # b*K+band. Match canonical's emission (concat of per-slice
-            # (nrows, K) tensors along the band axis) so XLA produces
-            # identical layout to the fallback path.
-            new_data = jnp.concatenate(
-                [flat_data[b] for b in range(B_total)], axis=-1
+            # data: `(*batch, nrows, K) → (nrows, B_total * K)` with
+            # output index `b_total*K + band`. Single `lax.reshape`
+            # with `dimensions=` fuses (i) the batch-axes flatten,
+            # (ii) the transpose putting nrows first, and (iii) the
+            # `(B_total, K) → B_total*K` flatten — one HLO primitive.
+            # Permutation: nrows-axis first, then all batch axes in
+            # order, then the band axis.
+            dims = (n_batch,) + tuple(range(n_batch)) + (n_batch + 1,)
+            new_data = lax.reshape(
+                op.data_broadcast, (op.nrows, k_total), dimensions=dims
             )
-            # cols: B * K entries, outer b, inner band — matches
+            # cols: B_total * K entries, outer b inner band — matches
             # canonical's `tuple(c for v in vals for c in v.in_cols)`
             # ordering.
             new_in_cols = tuple(
