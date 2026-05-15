@@ -800,6 +800,39 @@ def _(op, *, n, **params):
 
 
 # ---------------------------------------------------------------------------
+# Batch-reduction sum of unbatched BEllpack slices
+# ---------------------------------------------------------------------------
+
+def _reduce_sum_batched_be(slices, n):
+    """Sum a list of homogeneous unbatched BEllpack slices produced by
+    `_bellpack_unbatch` (same range, same out/in size, same `transposed`).
+
+    Dispatches BE-aware fast paths; falls back to the canonical N-ary
+    BE-add path in `_rules.add`.
+    """
+    if not slices:
+        return None
+    if len(slices) == 1:
+        return slices[0]
+    # TODO: BE-aware fast paths dispatched here (all-identical bands,
+    # all-unique T=True densify shortcut, all-unique T=True sparse
+    # widen). Falls through to canonical for the unhandled patterns.
+    from lineaxpr._rules.add import (  # noqa: PLC0415
+        _add_rule_canonical, _reorient_to_v_at_0,
+    )
+    from .base import replace_slots  # noqa: PLC0415
+    first = slices[0]
+    if first.transposed:
+        common_v_axis = first.v_axis if all(
+            s.v_axis == first.v_axis for s in slices[1:]
+        ) else None
+        flipped = [replace_slots(s, transposed=False) for s in slices]
+        res = _add_rule_canonical(flipped, [True] * len(flipped), n)
+        return _reorient_to_v_at_0(res, common_v_axis=common_v_axis)
+    return _add_rule_canonical(slices, [True] * len(slices), n)
+
+
+# ---------------------------------------------------------------------------
 # reduce_sum_op registrations
 # ---------------------------------------------------------------------------
 
@@ -818,11 +851,8 @@ def _(op, *, n, **params):
         axes_t = tuple(sorted(axes))
         # Full batch reduction.
         if axes_t == tuple(range(op.n_batch)):
-            from lineaxpr._rules.add import _add_chain  # noqa: PLC0415
             slices = _bellpack_unbatch(op)
-            if len(slices) == 1:
-                return slices[0]
-            return _add_chain(list(slices), n)
+            return _reduce_sum_batched_be(list(slices), n)
         # Partial batch-axis reduction.
         if (axes_t and axes_t[-1] < op.n_batch
                 and len(axes_t) < op.n_batch):
@@ -962,12 +992,8 @@ def _(op, *, n, **params):
     if (op.n_batch > 0
             and tuple(sorted(axes)) == tuple(range(op.n_batch + 1))
             and op.start_row == 0 and op.end_row == op.out_size):
-        from lineaxpr._rules.add import _add_chain  # noqa: PLC0415
         slices = _bellpack_unbatch(op)
-        if len(slices) == 1:
-            unbatched = slices[0]
-        else:
-            unbatched = _add_chain(list(slices), n)
+        unbatched = _reduce_sum_batched_be(list(slices), n)
         # Reduce remaining out axis. The unbatched LinOp may be BE or
         # BCOO; dispatch accordingly. For BE we pass V-augmented axes
         # (axis 1 for T=True, axis 0 for T=False — the out axis).
