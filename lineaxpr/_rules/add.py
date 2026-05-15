@@ -434,6 +434,66 @@ def _add_be_dedup(vals, first, n):
     ), n)
 
 
+def _pad_be_bands(p, k_target):
+    """Right-pad an unbatched BEllpack to `k_target` bands with -1
+    sentinel cols and zero values. Caller guarantees `p.k <= k_target`."""
+    if p.k == k_target:
+        return p
+    extra_k = k_target - p.k
+    extra_cols = tuple(
+        np.full(p.nrows, -1, dtype=np.intp) for _ in range(extra_k)
+    )
+    extra_vals = jnp.zeros((p.nrows, extra_k), dtype=p.data.dtype)
+    base = p.data_broadcast
+    return BEllpack(
+        p.start_row, p.end_row,
+        p.in_cols + extra_cols,
+        jnp.concatenate([base, extra_vals], axis=1),
+        p.out_size, p.in_size,
+    )
+
+
+def _be_row_disjoint_union(pieces, n):
+    """N-ary row-disjoint union of unbatched BEllpacks sharing
+    `(k, out_size, in_size)` and `batch_shape == ()`. Sorts by
+    `start_row` and concatenates along the row axis. Caller is
+    responsible for the row ranges being pairwise disjoint and
+    union-contiguous.
+
+    Output k equals input k — this path cannot widen bands. If any
+    piece arrived with `k >= in_size`, BE has already lost its storage
+    advantage and an upstream rule should have densified; raise so the
+    caller can trace back to that emission site rather than papering
+    over it with a densify here.
+    """
+    sorted_pieces = sorted(pieces, key=lambda v: v.start_row)
+    first = sorted_pieces[0]
+    k = first.k
+    if k >= first.in_size:
+        raise AssertionError(
+            f"_be_row_disjoint_union: k={k} >= in_size={first.in_size}. "
+            f"A BE piece reached the row-union path already wider than "
+            f"dense — fix the upstream rule that emitted it instead of "
+            f"silently densifying here."
+        )
+    parts = [v.data_broadcast for v in sorted_pieces]
+    new_values = jnp.concatenate(parts, axis=0)
+    new_in_cols: list[ColArr] = []
+    for b in range(k):
+        band_rows = [v.in_cols[b] for v in sorted_pieces]
+        if all(isinstance(c, np.ndarray) for c in band_rows):
+            new_in_cols.append(np.concatenate(band_rows, axis=0))
+        else:
+            # pyrefly: ignore [bad-argument-type]
+            new_in_cols.append(jnp.concatenate(
+                [jnp.asarray(c) for c in band_rows], axis=0))
+    return BEllpack(
+        sorted_pieces[0].start_row, sorted_pieces[-1].end_row,
+        tuple(new_in_cols), new_values,
+        first.out_size, first.in_size,
+    )
+
+
 def _add_be_overlap_merge(ep1, ep2, n):
     """Overlap-merge for exactly two unbatched BEllpacks with partially
     overlapping row ranges. Slices both to the overlap, recurses to
@@ -451,34 +511,27 @@ def _add_be_overlap_merge(ep1, ep2, n):
     merged_ov = _add_rule([ov1, ov2], [True, True], n)
     if not (isinstance(merged_ov, BEllpack) and merged_ov.k < ov1.k + ov2.k):
         return None
+    # `merged_ov.k` is the max k across all pieces: BE-validity (bands
+    # within one BE are distinct) plus dedup across `ov1`+`ov2` gives
+    # `merged_ov.k >= max(ep1.k, ep2.k)`, and the gate above caps it
+    # at `ep1.k + ep2.k - 1`. Head/tail pieces inherit k from ep1 or
+    # ep2, so they are always `<= merged_ov.k`.
+    k_max = merged_ov.k
     pieces = []
     if ep1.start_row < lo:
-        pieces.append(_slice_be_rows(ep1, ep1.start_row, lo))
+        pieces.append(_pad_be_bands(
+            _slice_be_rows(ep1, ep1.start_row, lo), k_max))
     if ep2.start_row < lo:
-        pieces.append(_slice_be_rows(ep2, ep2.start_row, lo))
+        pieces.append(_pad_be_bands(
+            _slice_be_rows(ep2, ep2.start_row, lo), k_max))
     pieces.append(merged_ov)
     if ep1.end_row > hi:
-        pieces.append(_slice_be_rows(ep1, hi, ep1.end_row))
+        pieces.append(_pad_be_bands(
+            _slice_be_rows(ep1, hi, ep1.end_row), k_max))
     if ep2.end_row > hi:
-        pieces.append(_slice_be_rows(ep2, hi, ep2.end_row))
-    k_max = max(p.k for p in pieces)
-    padded = []
-    for p in pieces:
-        if p.k < k_max:
-            extra_k = k_max - p.k
-            extra_cols = tuple(
-                np.full(p.nrows, -1, dtype=np.intp) for _ in range(extra_k)
-            )
-            extra_vals = jnp.zeros((p.nrows, extra_k), dtype=p.data.dtype)
-            base = p.data_broadcast
-            padded.append(BEllpack(
-                p.start_row, p.end_row,
-                p.in_cols + extra_cols,
-                jnp.concatenate([base, extra_vals], axis=1),
-                p.out_size, p.in_size))
-        else:
-            padded.append(p)
-    return _add_chain(padded, n)
+        pieces.append(_pad_be_bands(
+            _slice_be_rows(ep2, hi, ep2.end_row), k_max))
+    return _be_row_disjoint_union(pieces, n)
 
 
 # ---------------------------------------------------------------------------
@@ -829,24 +882,7 @@ def _add_rule_canonical(invals, traced, n):
             for i in range(len(sorted_vals) - 1)
         )
         if abut:
-            k_new = first.k
-            parts = [v.data_broadcast for v in sorted_vals]
-            new_values = jnp.concatenate(parts, axis=0)
-            new_in_cols: list[ColArr] = []
-            for b in range(k_new):
-                band_rows = [v.in_cols[b]
-                             for v in sorted_vals]
-                if all(isinstance(c, np.ndarray) for c in band_rows):
-                    new_in_cols.append(np.concatenate(band_rows, axis=0))
-                else:
-                    # pyrefly: ignore [bad-argument-type]
-                    new_in_cols.append(jnp.concatenate(
-                        [jnp.asarray(c) for c in band_rows], axis=0))
-            return _densify_if_wider_than_dense(BEllpack(
-                sorted_vals[0].start_row, sorted_vals[-1].end_row,
-                tuple(new_in_cols), new_values,
-                first.out_size, first.in_size,
-            ), n)
+            return _be_row_disjoint_union(sorted_vals, n)
 
     # Overlap merge for exactly two unbatched BEllpacks with non-trivial
     # overlapping (non-same, non-disjoint) row ranges.
