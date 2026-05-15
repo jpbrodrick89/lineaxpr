@@ -815,20 +815,80 @@ def _reduce_sum_batched_be(op, n):
        * all-identical bands — every `in_cols[b]` is batch-shared
          (1D ndarray or slice) → sum `op.data_broadcast` over batch
          axes; emit unbatched BE with the same cols.
-       * (future) all-unique T=True densify shortcut, all-unique
-         T=True sparse widen.
+       * all-per-batch bands, sparse widen — every `in_cols[b]` is
+         per-batch (`ndim == 1 + n_batch`) and `B_total * k <
+         in_size` so the widened result stays sparse → emit unbatched
+         BE_T with `(nrows, B_total * k)` data and exploded cols.
+       * (future) all-per-batch bands, T=True densify shortcut.
     2. Canonical fallback: unbatch into N slices, send through N-ary
        `_add_rule_canonical` (flip-canonical-reorient for T=True).
     """
     assert op.n_batch >= 1
-    axes_t = tuple(range(op.n_batch))
+    n_batch = op.n_batch
+    axes_t = tuple(range(n_batch))
+
+    # Normalize any static 2D-batch-uniform col to 1D so the fast
+    # paths' ndim-based gates classify it correctly. This is a
+    # downstream cleanup of an upstream-rule code smell: a rule that
+    # emits a `(*batch, nrows)` static col with batch-axis duplicates
+    # should have emitted `(nrows,)` directly. Until those rules are
+    # audited, collapse here.
+    def _collapse_uniform(c):
+        if not isinstance(c, np.ndarray) or c.ndim != 1 + n_batch:
+            return c
+        head = c.reshape(-1, c.shape[-1])
+        if head.shape[0] <= 1 or np.all(head == head[0]):
+            return head[0] if head.shape[0] else c
+        return c
+    in_cols = tuple(_collapse_uniform(c) for c in op.in_cols)
 
     # 1a. All-identical bands: every in_cols entry is batch-shared.
-    if all(isinstance(c, slice) or c.ndim == 1 for c in op.in_cols):
+    if all(isinstance(c, slice) or c.ndim == 1 for c in in_cols):
         new_data = op.data_broadcast.sum(axis=axes_t)
         return BEllpack(
             op.start_row, op.end_row,
-            op.in_cols, new_data,
+            in_cols, new_data,
+            op.out_size, op.in_size,
+            batch_shape=(),
+            transposed=op.transposed,
+        )
+
+    # 1b. All-per-batch bands, sparse widen. Every band's cols are
+    #     per-batch ndarray `(*batch, nrows)`, and the widened band
+    #     count `B_total * op.k` stays under `in_size` so the result
+    #     remains worth keeping as BE. Emit directly without unbatch
+    #     / flip / canonical / reorient.
+    B_total = int(np.prod(op.batch_shape))
+    k_total = B_total * op.k
+    if (k_total < op.in_size
+            and all(hasattr(c, "ndim") and c.ndim == 1 + n_batch
+                    for c in in_cols)):
+        # Flatten leading batch axes for data and cols when n_batch>1.
+        if n_batch == 1:
+            flat_data = op.data_broadcast            # (B, nrows, K)
+            flat_cols = in_cols                      # K × (B, nrows)
+        else:
+            flat_data = op.data_broadcast.reshape(
+                (B_total, op.nrows, op.k))
+            flat_cols = tuple(c.reshape((B_total, op.nrows))
+                              for c in in_cols)
+        # data: (B, nrows, K) → (nrows, B*K) with output index b*K+band.
+        # Match canonical's emission (concat of per-slice (nrows, K)
+        # tensors along the band axis) so XLA produces identical
+        # layout to the fallback path.
+        new_data = jnp.concatenate(
+            [flat_data[b] for b in range(B_total)], axis=-1
+        )
+        # cols: B * K entries, outer b, inner band — matches canonical's
+        # `tuple(c for v in vals for c in v.in_cols)` ordering.
+        new_in_cols = tuple(
+            flat_cols[band][b]
+            for b in range(B_total)
+            for band in range(op.k)
+        )
+        return BEllpack(
+            op.start_row, op.end_row,
+            new_in_cols, new_data,
             op.out_size, op.in_size,
             batch_shape=(),
             transposed=op.transposed,
