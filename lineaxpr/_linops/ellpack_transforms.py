@@ -815,19 +815,19 @@ def _reduce_sum_batched_be(op, n):
        * all-identical bands — every `in_cols[b]` is batch-shared
          (1D ndarray or slice) → sum `op.data_broadcast` over batch
          axes; emit unbatched BE with the same cols.
-       * all-per-batch bands, sparse widen — every `in_cols[b]` is
-         per-batch (`ndim == 1 + n_batch`) and `B_total * k <
-         in_size` so the widened result stays sparse → emit unbatched
-         BE with `(nrows, B_total * k)` data and exploded cols. Fires
-         for static AND traced cols (canonical's `_add_be_dedup`
-         can't fold traced cols either, so uniqueness check is
-         skipped optimistically for the traced case).
+       * all-per-batch bands — every `in_cols[b]` is per-batch
+         (`ndim == 1 + n_batch`) → build the widened unbatched BE
+         directly (single `lax.reshape` for data, exploded cols).
+         If `k_total >= in_size` the widened BE densifies anyway →
+         return `.todense()` (T=True writes straight into V-at-0,
+         skipping the transpose canonical does on its BE_F form).
+         Else return as BE. Fires for static AND traced cols
+         (canonical's `_add_be_dedup` can't fold traced cols either,
+         so the uniqueness check is skipped optimistically for the
+         traced case).
     2. Canonical fallback: unbatch into N slices, send through N-ary
        `_add_rule_canonical` (flip-canonical-reorient for T=True).
-       Used for the dense-widen case (k_total >= in_size) until we
-       find a direct-scatter chain that matches canonical's XLA
-       kernel choice — see memory project_dense_widen_scatter_layout
-       _sensitivity.
+       Used when the uniqueness check fails (dedup may shrink k).
     """
     assert op.n_batch >= 1
     n_batch = op.n_batch
@@ -876,9 +876,16 @@ def _reduce_sum_batched_be(op, n):
         for c in in_cols
     )
 
-    # 1b. All-per-batch bands, sparse widen. `k_total < in_size` →
-    #     widened result stays sparse. Emit unbatched BE directly.
-    if all_per_batch and k_total < op.in_size:
+    # 1b. All-per-batch bands. Build the widened unbatched BE
+    #     directly; if `k_total >= in_size` the widened BE would
+    #     densify anyway → return `.todense()`. For T=True this
+    #     scatters straight into the V-at-0 `(in, out)` canvas
+    #     (canonical builds BE_F → todense → trailing transpose;
+    #     we skip the transpose). Putting both sparse and dense
+    #     widen behind the same emission also keeps any future
+    #     scatter-add optimization in `_todense_unbatched` —
+    #     applied uniformly.
+    if all_per_batch:
         # Cols indexed by flattened batch (B_total, nrows). For static
         # np this is a view (no HLO). For traced jnp it's a reshape op.
         flat_cols = (in_cols if n_batch == 1
@@ -904,36 +911,29 @@ def _reduce_sum_batched_be(op, n):
             all_unique = True
         if all_unique:
             # data: `(*batch, nrows, K) → (nrows, B_total * K)`.
-            # Static cols: single `lax.reshape` fuses the batch-
-            # flatten + transpose + band-flatten into one primitive.
-            # Traced cols (SPARSINE-class): canonical-style concat of
-            # per-batch slabs along the band axis compiles to a
-            # faster downstream scatter than the lax.reshape form.
-            if all(_is_static_col(c) for c in flat_cols):
-                dims = (n_batch,) + tuple(range(n_batch)) + (n_batch + 1,)
-                new_data = lax.reshape(
-                    op.data_broadcast, (op.nrows, k_total),
-                    dimensions=dims,
-                )
-            else:
-                flat_data = (op.data_broadcast if n_batch == 1
-                             else op.data_broadcast.reshape(
-                                 (B_total, op.nrows, op.k)))
-                new_data = jnp.concatenate(
-                    [flat_data[b] for b in range(B_total)], axis=-1
-                )
+            # Single `lax.reshape(dimensions=...)` fuses the batch-
+            # flatten + nrows-first transpose + band-flatten into
+            # one primitive.
+            dims = (n_batch,) + tuple(range(n_batch)) + (n_batch + 1,)
+            new_data = lax.reshape(
+                op.data_broadcast, (op.nrows, k_total),
+                dimensions=dims,
+            )
             new_in_cols = tuple(
                 flat_cols[band][b]
                 for b in range(B_total)
                 for band in range(op.k)
             )
-            return BEllpack(
+            widened = BEllpack(
                 op.start_row, op.end_row,
                 new_in_cols, new_data,
                 op.out_size, op.in_size,
                 batch_shape=(),
                 transposed=op.transposed,
             )
+            if k_total >= op.in_size:
+                return widened.todense()
+            return widened
         # Fall through to canonical — dedup may shrink k_total.
 
 
