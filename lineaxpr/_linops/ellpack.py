@@ -868,9 +868,23 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
         return (np.stack if isinstance(rows, np.ndarray)
                 else jnp.stack)([rows, cols], axis=axis)
 
+    # Concrete jax.Arrays → np at trace time so the static-cols fast
+    # path can handle them. D→H once per col on GPU; on CPU free.
+    # Moved above the k=1 split so both `k=1` and `k>=2` paths share
+    # the conversion (the k>=2 path's own pre-conversion at the
+    # `per_band_cols` initialisation below now becomes a no-op for
+    # already-np cols).
+    in_cols_np = tuple(
+        np.asarray(c) if (not isinstance(c, np.ndarray)
+                          and not isinstance(c, jax.core.Tracer)
+                          and hasattr(c, "__array__"))
+        else c
+        for c in e.in_cols
+    )
+
     # k=1 fast path — single band; flatten the trailing 1 from data.
     if k == 1:
-        cols_b = e.in_cols[0]
+        cols_b = in_cols_np[0]
         data_1d = e_data[..., 0]
         if isinstance(cols_b, np.ndarray):
             if (cols_b >= 0).all():
@@ -913,18 +927,7 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
     #     chosen to match the empirical split: NONCVX k=3 is the only
     #     known case needing loop; SPARSINE k=6 and up want vec.
     _BE_TO_BCOO_LOOP_K_THRESHOLD = 3
-    per_band_cols = list(e.in_cols)
-    # Concrete jax.Arrays (ECF-folded constants) → np.ndarray at trace
-    # time so the static-cols fast path can handle them. Only Tracers
-    # remain traced. Saves the per-band `jnp.where` sentinel mask when
-    # all cols can be resolved statically.
-    per_band_cols = [
-        np.asarray(c) if (not isinstance(c, np.ndarray)
-                          and not isinstance(c, jax.core.Tracer)
-                          and hasattr(c, "__array__"))
-        else c
-        for c in per_band_cols
-    ]
+    per_band_cols = list(in_cols_np)
     any_traced_cols = any(not isinstance(c, np.ndarray) for c in per_band_cols)
     if not any_traced_cols:
         # Static cols: always vectorize (any K, any nrows).
