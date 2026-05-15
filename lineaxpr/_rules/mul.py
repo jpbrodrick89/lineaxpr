@@ -202,38 +202,24 @@ def _mul_rule(invals, traced, n, **params):
                 transposed=traced_op.transposed,
             )
     # Per-in-col scale path: scale aligns with the matrix's IN axis
-    # (last axis of `(*batch, out, in)` for T=False, axis 1 of
-    # `(in, *batch, out)` for T=True — but for the rule we just check
-    # `traced_op.shape[-1]` since it equals the BE's logical last
-    # matrix axis when batch=()). For a BE with static `np.ndarray`
-    # in_cols, gather `scale[in_cols[b]]` (clamped at 0 for sentinels)
-    # and multiply into `data`; sentinel rows already carry data=0 so
-    # no extra masking needed (but we mask defensively for k>=1).
+    # (scale.ndim == 1, scale.shape[0] == in_size). Not currently
+    # exercised by the sif2jax sweep (both regimes). Raise loudly
+    # rather than carry a structural BE path that nothing hits — the
+    # previous implementation also gated on `all(in_cols are static
+    # np.ndarray)` and would silently fall through to dense for
+    # tracer/concrete-jax cols, masking the gap. If a real workload
+    # surfaces this shape, the call stack will name the rule directly.
     if (isinstance(traced_op, BEllpack)
             and traced_op.n_batch == 0
             and not traced_op.transposed
             and hasattr(scale, "shape")
             and scale.ndim == 1
-            and scale.shape[0] == traced_op.in_size
-            and all(isinstance(c, np.ndarray) and c.ndim == 1
-                    for c in traced_op.in_cols)):
-        scale_arr = jnp.asarray(scale)
-        gathered = []
-        masks = []
-        for c in traced_op.in_cols:
-            safe = np.maximum(c, 0)
-            gathered.append(scale_arr[safe])
-            masks.append(jnp.asarray(c >= 0))
-        stacked = jnp.stack(gathered, axis=-1)
-        mask_stack = jnp.stack(masks, axis=-1)
-        mul_factor = jnp.where(mask_stack, stacked, 0.0)
-        new_data = traced_op.data * mul_factor
-        return BEllpack(
-            start_row=traced_op.start_row, end_row=traced_op.end_row,
-            in_cols=traced_op.in_cols, data=new_data,
-            out_size=traced_op.out_size, in_size=traced_op.in_size,
-            batch_shape=traced_op.batch_shape,
-            transposed=traced_op.transposed,
+            and scale.shape[0] == traced_op.in_size):
+        raise NotImplementedError(
+            "per-in-col scale on BEllpack not supported; "
+            "please raise an issue at "
+            "https://github.com/jpbrodrick89/lineaxpr/issues with the "
+            "minimal f(y) that triggers this."
         )
     # Dense fallback: just trust natural broadcasting. Under vmap, JAX
     # already wraps scale appropriately so `scale * dense` does the
