@@ -299,7 +299,12 @@ class BEllpack:
             # to 1D for the single scatter.
             cols_b = self.in_cols[0]
             data_1d = data_full[..., 0]
-            if isinstance(cols_b, np.ndarray) and (cols_b >= 0).all():
+            # `(cols_b >= 0).all()` runs via Array-API for both np and
+            # concrete-jax cols (returns a 0-d scalar); `bool(...)` is a
+            # cheap 0-d D→H. `dense.at[]` accepts concrete-jax indices
+            # — JAX embeds them as Literals, so the indices-are-sorted
+            # /unique-indices hints still produce a baked-constant idx.
+            if _is_static_col(cols_b) and bool((cols_b >= 0).all()):
                 idx = ((cols_b, rows_1d) if self.transposed
                        else (rows_1d, cols_b))
                 return dense.at[idx].add(
@@ -368,11 +373,16 @@ class BEllpack:
         if k == 1:
             cols_b = self.in_cols[0]
             data_nb = data_full[..., 0]  # (*batch, nrows)
-            if isinstance(cols_b, np.ndarray) and cols_b.ndim == 1:
-                cols_nd = np.broadcast_to(cols_b, nb_shape)
+            # Polymorphic broadcast: np-broadcast for np, jnp-broadcast
+            # for concrete-jax (both are strided views, no allocation).
+            # Keeps `cols_nd` static-flavoured for the `.all()` check
+            # and the downstream fancy index.
+            if _is_static_col(cols_b) and cols_b.ndim == 1:
+                lib = np if isinstance(cols_b, np.ndarray) else jnp
+                cols_nd = lib.broadcast_to(cols_b, nb_shape)
             else:
                 cols_nd = jnp.asarray(cols_b)
-            if isinstance(cols_nd, np.ndarray) and (cols_nd >= 0).all():
+            if _is_static_col(cols_nd) and bool((cols_nd >= 0).all()):
                 if self.transposed:
                     idx = (cols_nd,) + tuple(batch_idx_arrays) + (row_idx,)
                 else:
