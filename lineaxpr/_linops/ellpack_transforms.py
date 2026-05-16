@@ -805,8 +805,7 @@ def _(op, *, n, **params):
 
 def _reduce_sum_batched_be(op, n):
     """Sum a batched BEllpack `op` over all its batch axes, returning
-    an unbatched LinOp (BE / BCOO / dense — whatever the fast paths
-    or canonical fallback emit).
+    an unbatched LinOp.
 
     Single dispatch point for `reduce_sum_op[BEllpack]`'s full-batch
     and full-structural reductions. Tiers:
@@ -825,9 +824,17 @@ def _reduce_sum_batched_be(op, n):
          (canonical's `_add_be_dedup` can't fold traced cols either,
          so the uniqueness check is skipped optimistically for the
          traced case).
-    2. Canonical fallback: unbatch into N slices, send through N-ary
-       `_add_rule_canonical` (flip-canonical-reorient for T=True).
-       Used when the uniqueness check fails (dedup may shrink k).
+
+    2. Dedup fallback — unbatch into N slices and route through
+       canonical's `_add_rule_canonical`. The ONLY reason to take
+       this path is to give `_add_be_dedup` a chance to fold
+       cols-collisions across slices (the static-cols uniqueness
+       check inside tier 1 returned False). Verified empirically
+       across the full sif2jax sweep: only 1/21 batched reduce_sum
+       calls reaches this branch, and it's the PENALTY3
+       `(200, 198, 198)` case where dedup does help. Any other
+       reason to land here is a sign that a fast-path gate is too
+       narrow — please audit before just extending this branch.
     """
     assert op.n_batch >= 1
     n_batch = op.n_batch
@@ -952,10 +959,21 @@ def _reduce_sum_batched_be(op, n):
             if k_total >= op.in_size:
                 return widened.todense()
             return widened
-        # Fall through to canonical — dedup may shrink k_total.
+        # Fall through to the dedup fallback below.
 
-
-    # 2. Canonical fallback.
+    # 2. Dedup fallback. The ONLY reason to reach here is so that
+    #    `_add_be_dedup` (inside `_add_rule_canonical`) can fold
+    #    cols-collisions across slices. Reachable in two cases:
+    #    (a) all-per-batch + uniqueness check failed (collision
+    #        confirmed at trace time);
+    #    (b) mixed cols (some 1D-shared bands and some per-batch
+    #        bands in the same op): would expand the 1D-shared
+    #        bands B times after widening, so dedup is needed to
+    #        fold them. Empirically (full sif2jax sweep) only (a)
+    #        fires, and only on PENALTY3 `(200, 198, 198)` k=3.
+    #    If you reach this branch via a new path AND dedup doesn't
+    #    actually help, the fast-path gate above wants extending
+    #    rather than routing through here.
     slices = list(_bellpack_unbatch(op))
     if len(slices) == 1:
         return slices[0]
