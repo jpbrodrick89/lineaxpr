@@ -1055,8 +1055,6 @@ def _(op, *, n, **params):
                             c, op.batch_shape + (op.nrows,))
                         # pyrefly: ignore [bad-argument-type]
                         new_in_cols.append(c_full[:, r])
-            new_values = op.data_broadcast.reshape(B, O * K)
-
             def _col_key(c):
                 if _is_static_col(c):
                     cn = c if isinstance(c, np.ndarray) else np.asarray(c)
@@ -1077,6 +1075,35 @@ def _(op, *, n, **params):
                     group_cols.append(c)
                 assigned[i] = g
             n_groups = len(group_cols)
+            # Scalar-data fast path: every (b, r, band) holds the same
+            # value v. After "summing", output cell (b, g) = v *
+            # count[g] (rows_equal layout — batch-uniform), or just v
+            # if no dedup. Skip materializing the (B, O*K) full data
+            # tensor and the dedup scatter.
+            if op.data.ndim == 0:
+                if n_groups < len(new_in_cols):
+                    count_np = np.bincount(assigned,
+                                           minlength=n_groups).astype(np.int32)
+                    # Concrete jnp array → ECF constant-folds the mul;
+                    # without ECF stays as a small device buffer (no
+                    # per-call host→device transfer).
+                    count_arr = jnp.asarray(count_np)
+                    scaled = op.data * count_arr  # (n_groups,)
+                    new_data = scaled.reshape(1, n_groups)  # rows_equal
+                    return _densify_if_wider_than_dense(BEllpack(
+                        start_row=0, end_row=B,
+                        in_cols=tuple(group_cols), data=new_data,
+                        out_size=B, in_size=op.in_size,
+                        transposed=op.transposed,
+                    ), n)
+                # No dedup: every band still holds scalar v. Keep 0-D.
+                return _densify_if_wider_than_dense(BEllpack(
+                    start_row=0, end_row=B,
+                    in_cols=tuple(new_in_cols), data=op.data,
+                    out_size=B, in_size=op.in_size,
+                    transposed=op.transposed,
+                ), n)
+            new_values = op.data_broadcast.reshape(B, O * K)
             if n_groups < len(new_in_cols):
                 dedup_values = jnp.zeros(
                     (B, n_groups), dtype=new_values.dtype
