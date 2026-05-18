@@ -451,6 +451,34 @@ def _(op, *, n, **params):
             batch_shape=new_batch,
             transposed=out_transposed,
         )
+    # Diagonal broadcast with non-singleton trailing axes — the
+    # reduce_sum-adjoint pattern in reverse-mode AD (e.g. jacrev /
+    # hessian of `sum(f(y, k), axis=k)`). Bid output[v, j, ..., k] =
+    # c·δ(v, j) replicated across the trailing k axis. Emit a BE with
+    # `batch_shape=(*leading, n)`, `out_size=K`, `nrows=K`, and
+    # `in_cols[0]` a `(n, K)` stride-0 view of `np.arange(n)[:, None]`
+    # — each batch j has constant col j across all K rows. The
+    # downstream consumers (mul / reduce_sum / etc.) operate on the
+    # BE structurally instead of seeing the materialised `(n, n, K)`
+    # tensor. Restricted to the simple single-trailing-axis case for
+    # now (the multi-axis generalisation needs care with cols layout).
+    if (len(broadcast_dimensions) == 1
+            and shape[broadcast_dimensions[0]] == op.n
+            and broadcast_dimensions[0] == len(shape) - 2
+            and all(s == 1 for s in shape[:broadcast_dimensions[0]])):
+        K = int(shape[-1])
+        leading_singletons = tuple(shape[:broadcast_dimensions[0]])
+        scalar = jnp.asarray(op.data)
+        cols_2d = np.broadcast_to(
+            np.arange(op.n)[:, None], (op.n, K)
+        )  # stride-0 view, no allocation
+        return BEllpack(
+            start_row=0, end_row=K,
+            in_cols=(cols_2d,), data=scalar,
+            out_size=K, in_size=op.n,
+            batch_shape=leading_singletons + (op.n,),
+            transposed=out_transposed,
+        )
     if inside_vmap:
         # V-at-0 fallback: structural BE didn't match, but we know V
         # is at output axis 0. Densify on the original full params
