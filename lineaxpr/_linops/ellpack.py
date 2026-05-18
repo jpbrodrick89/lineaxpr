@@ -279,6 +279,31 @@ class BEllpack:
 
     def _todense_unbatched(self):
         rows_1d = np.arange(self.start_row, self.end_row)
+        # Fast path: band-uniform identity-cover BE. Each band j carries
+        # a single constant col-per-row, the k bands cover every column
+        # of `in_size` with a permutation, and the row range is the full
+        # `[0, out_size)` extent. In that case the `(nrows, k)` `data`
+        # tensor *is* the dense `(out_size, in_size)` matrix (modulo a
+        # static column permutation when bands aren't in identity
+        # order). Emit a structural reshape / take instead of the
+        # scatter-add path — the most common shape coming out of fully-
+        # dense jacobian extraction (e.g. DMN-class problems).
+        if (self.start_row == 0
+                and self.end_row == self.out_size
+                and self.k == self.in_size
+                and all(isinstance(c, np.ndarray) and c.shape == (self.nrows,)
+                        for c in self.in_cols)
+                and all(bool((c == c[0]).all()) and int(c[0]) >= 0
+                        for c in self.in_cols)):
+            band_cols = np.array([int(c[0]) for c in self.in_cols])
+            if len(set(band_cols.tolist())) == self.k:  # permutation
+                data_full = self.data_broadcast  # (out, k)
+                if (band_cols == np.arange(self.k)).all():
+                    dense = data_full
+                else:
+                    inv_perm = np.argsort(band_cols)
+                    dense = data_full[:, inv_perm]
+                return dense.T if self.transposed else dense
         if self.transposed:
             dense = jnp.zeros((self.in_size, self.out_size), self.dtype)
         else:
