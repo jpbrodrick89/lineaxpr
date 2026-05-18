@@ -392,6 +392,22 @@ class BEllpack:
                 and all(isinstance(c, np.ndarray) and c.ndim == 1
                         and c.shape == (self.nrows,) and bool((c >= 0).all())
                         for c in self.in_cols)):
+            # Guardrail: the per-band fold below was tuned for k=1/2 which
+            # is what the slow sweep exercises. For wider k the inline
+            # `k` mul+add ops on `(in, *batch, out)` canvases would dominate
+            # — a `dot_general` over the band axis (sum-over-k as a real
+            # contraction hitting the vectorised GEMM kernel) would be the
+            # right thing. Raise rather than silently degrade so a future
+            # problem hitting wide-k surfaces here for explicit fast-path
+            # treatment.
+            if self.k > 2:
+                raise NotImplementedError(
+                    f"_todense_batched fast path: k={self.k} > 2 with "
+                    f"1D-shared-static cols. The per-band fold scales "
+                    f"poorly; add a dot_general-based path for wide-k. "
+                    f"(in={self.in_size}, out={self.out_size}, "
+                    f"batch={self.batch_shape}, T={self.transposed})"
+                )
             in_size = self.in_size
             nrows = self.nrows
             v_idx = np.arange(in_size)
