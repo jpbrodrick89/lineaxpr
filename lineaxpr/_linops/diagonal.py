@@ -41,10 +41,26 @@ class ConstantDiagonal:
     different-cols BEs without band-widening).
     """
 
-    __slots__ = ("n", "data")
+    __slots__ = ("n", "data", "is_one")
 
-    def __init__(self, n: int, data: Any = 1.0):
+    def __init__(self, n: int, data: Any = 1.0, *, is_one: bool | None = None):
         self.n = n
+        # `is_one` flags "data is statically 1.0" — propagates the
+        # Identity-seed fast path through tracing where the `data`
+        # field becomes a Tracer and can no longer be inspected. Auto-
+        # detect for known-concrete input types; callers (e.g. the
+        # `Identity()` factory below) may pass `is_one=True` explicitly
+        # when they already wrapped a `1.0` with `jnp.asarray(..., dtype=)`.
+        if is_one is None:
+            if isinstance(data, float) and data == 1.0:
+                is_one = True
+            elif isinstance(data, int) and data == 1:
+                is_one = True
+            elif isinstance(data, np.ndarray) and data.shape == () and bool(data == 1.0):
+                is_one = True
+            else:
+                is_one = False
+        self.is_one = is_one
         # Intern once: subsequent `jnp.asarray(self.data)` calls are
         # no-ops, preserving Python `is` identity across rule emissions.
         self.data = data if isinstance(data, jax.Array) else jnp.asarray(data)
@@ -58,8 +74,8 @@ class ConstantDiagonal:
         return jnp.asarray(self.data).dtype
 
     def todense(self):
-        if isinstance(self.data, float) and self.data == 1.0:
-            return jnp.eye(self.n)
+        if self.is_one:
+            return jnp.eye(self.n, dtype=self.dtype)
         return self.data * jnp.eye(self.n)
 
     def to_bcoo(self):
@@ -70,7 +86,8 @@ class ConstantDiagonal:
         return self
 
     def __neg__(self):
-        return replace_slots(self, data=-self.data)
+        # Negating drops the `is_one` tag: -1.0 isn't 1.0.
+        return replace_slots(self, data=-self.data, is_one=False)
 
 
 def Identity(n: int, dtype=None):
@@ -80,7 +97,7 @@ def Identity(n: int, dtype=None):
     Jacobian of a linear function.
     """
     data = jnp.asarray(1.0, dtype=dtype) if dtype is not None else 1.0
-    return ConstantDiagonal(n, data)
+    return ConstantDiagonal(n, data, is_one=True)
 
 
 class Diagonal:

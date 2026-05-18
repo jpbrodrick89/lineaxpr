@@ -90,7 +90,12 @@ def _make_unary_rule(dispatch_fn, *, zero_preserving=False):
             return None
         if zero_preserving:
             if isinstance(op, LinOpProtocol):
-                return replace_slots(op, data=dispatch_fn(op.data, **params))
+                # Any zero-preserving primitive that mutates `data` drops
+                # ConstantDiagonal's `is_one` tag — the new data isn't 1.0
+                # in general (e.g. neg, abs, copy of a non-1.0 input).
+                extras = {"is_one": False} if hasattr(op, "is_one") else {}
+                return replace_slots(
+                    op, data=dispatch_fn(op.data, **params), **extras)
             return dispatch_fn(op, **params)
         return dispatch_fn(op, n=n, **params)
     return rule
