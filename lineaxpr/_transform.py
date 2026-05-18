@@ -82,6 +82,7 @@ from jax.experimental import sparse
 from jax.extend import core
 
 from ._linops import Identity, LinOpProtocol
+from ._rules.matmul_rewrite import rewrite_matmul_patterns
 from ._rules.registry import materialize_rules
 from ._rules.add import (
     BELLPACK_DEDUP_LIMIT,  # noqa: F401 — accessible as lineaxpr._transform.BELLPACK_DEDUP_LIMIT
@@ -174,7 +175,7 @@ def _walk_with_seed(linear_fn, seed_linop):
     """
     placeholder = jax.ShapeDtypeStruct(seed_linop.shape, seed_linop.dtype)
     cj = jax.make_jaxpr(linear_fn)(placeholder)
-    jaxpr = cj.jaxpr
+    jaxpr = rewrite_matmul_patterns(cj.jaxpr)
 
     if len(jaxpr.invars) != 1:
         raise NotImplementedError("multi-input linear_fn not yet handled")

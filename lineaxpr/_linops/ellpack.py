@@ -395,7 +395,15 @@ class BEllpack:
             in_size = self.in_size
             nrows = self.nrows
             v_idx = np.arange(in_size)
-            # Per-band static (in_size, nrows) indicator mask.
+            # Per-band static (in_size, nrows) indicator mask. The Python
+            # `for band` loop below is a *trace-time* loop over the k
+            # tuple — each iteration emits one mul + one add HLO op, so
+            # the compiled program is `k` inlined adds, not a Python-level
+            # runtime loop. Vectorising via stack+sum produces a single
+            # `(k, in_size, *batch, nrows)` intermediate (k× the output
+            # size) that measured ~12% slower than the per-band fold —
+            # XLA fuses the k=1/2 inline-add chain better than the
+            # reduce_sum over a tiny stacked axis.
             masks = [
                 (c[None, :] == v_idx[:, None]).astype(self.dtype)
                 for c in self.in_cols
@@ -404,10 +412,6 @@ class BEllpack:
             n_batch = self.n_batch
             assert self.k >= 1
             if self.transposed:
-                # Output shape (in_size, *batch_shape, nrows).
-                # `data[..., band]` shape (*batch_shape, nrows).
-                # Mask broadcast against batch dims via leading singletons:
-                # mask_b shape `(in_size, *((1,) * n_batch), nrows)`.
                 mask_b_shape = (in_size,) + (1,) * n_batch + (nrows,)
                 accum = (jnp.asarray(masks[0].reshape(mask_b_shape))
                          * data_full[..., 0][None, ...])
@@ -416,8 +420,6 @@ class BEllpack:
                     db = data_full[..., band][None, ...]
                     accum = accum + mb * db
                 return accum
-            # Output shape (*batch_shape, nrows, in_size).
-            # `data[..., band]` shape (*batch_shape, nrows).
             mask_b_shape = (1,) * n_batch + (nrows, in_size)
             accum = (jnp.asarray(masks[0].T.reshape(mask_b_shape))
                      * data_full[..., 0][..., None])
