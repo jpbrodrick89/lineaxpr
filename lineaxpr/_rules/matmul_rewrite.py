@@ -298,6 +298,24 @@ def _try_dot_two_factors(
     if tuple(dot_out_shape) != tuple(out_aval.shape):
         return None
 
+    # Cost guard: only emit dot_general when the contracting axis is
+    # strictly larger than every output axis — i.e. the matmul is
+    # genuinely "tall" relative to its output. For square/fat shapes
+    # (m <= max(output)) measurement shows mul+reduce_sum either ties
+    # or beats GEMM (XLA fuses the mul+reduce well when the
+    # intermediate (V, m, K) is small enough to tile). Skipping the
+    # rewrite there avoids the kernel-launch overhead of dot_general
+    # without losing the genuine GEMM wins on tall matmuls.
+    #
+    # Observed: PENALTY3 (m=200, out=(200, 200)) +42% slower with dot,
+    # SPIN2LS (m=50, out=(102, 50)) +52% slower — both have m <=
+    # max(output). DMN15102LS (m=4643, out=(66, 33)) 17x faster — m
+    # >> max(output).
+    contract_size = int(lhs_op.aval.shape[lhs_red])
+    out_max = max(dot_out_shape) if dot_out_shape else 1
+    if contract_size <= out_max:
+        return None
+
     out = builder.new_var(out_aval)
     builder.emit(
         lax.dot_general_p, [lhs_op, rhs_op], out,
