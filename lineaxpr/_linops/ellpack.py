@@ -371,6 +371,61 @@ class BEllpack:
     def _todense_batched(self):
         # T=False canvas: (*batch, out, in). T=True canvas:
         # (in, *batch, out) so the trailing transpose is unnecessary.
+        # Fast path: batched BE with 1D shared static cols (no
+        # per-batch variation) and full-row coverage. Replace the
+        # scatter into a `(*batch, in, out)`-sized zeros canvas with a
+        # static `(in, nrows)` indicator-mask multiply broadcast over
+        # the batch axes. Avoids materialising a `(*batch, nrows, k)`
+        # index tensor (which can be huge — e.g. 80MB for
+        # DMN15102LS-class hessian intermediates where the scatter
+        # forced XLA constant-folding > 1s) and replaces O(nse) scatter
+        # with a fused stride-0 broadcast-multiply.
+        #
+        # Mask `M_band[v, r] = (in_cols[band][r] == v)` is static
+        # (`in_size * nrows` bools, e.g. 66*33 = 2178 — tiny). For each
+        # band: contribution = M_band.T-or-shape-aligned × data[..., band].
+        # Sum across bands gives the dense canvas. Triggered by the
+        # DMN15102LS hessian path's batched BE intermediates with k=1/2
+        # and 1D static cols from primal slicing (y[0::2] / y[1::2]).
+        if (self.start_row == 0
+                and self.end_row == self.out_size
+                and all(isinstance(c, np.ndarray) and c.ndim == 1
+                        and c.shape == (self.nrows,) and bool((c >= 0).all())
+                        for c in self.in_cols)):
+            in_size = self.in_size
+            nrows = self.nrows
+            v_idx = np.arange(in_size)
+            # Per-band static (in_size, nrows) indicator mask.
+            masks = [
+                (c[None, :] == v_idx[:, None]).astype(self.dtype)
+                for c in self.in_cols
+            ]
+            data_full = self.data_broadcast  # (*batch, nrows, k)
+            n_batch = self.n_batch
+            assert self.k >= 1
+            if self.transposed:
+                # Output shape (in_size, *batch_shape, nrows).
+                # `data[..., band]` shape (*batch_shape, nrows).
+                # Mask broadcast against batch dims via leading singletons:
+                # mask_b shape `(in_size, *((1,) * n_batch), nrows)`.
+                mask_b_shape = (in_size,) + (1,) * n_batch + (nrows,)
+                accum = (jnp.asarray(masks[0].reshape(mask_b_shape))
+                         * data_full[..., 0][None, ...])
+                for band in range(1, self.k):
+                    mb = jnp.asarray(masks[band].reshape(mask_b_shape))
+                    db = data_full[..., band][None, ...]
+                    accum = accum + mb * db
+                return accum
+            # Output shape (*batch_shape, nrows, in_size).
+            # `data[..., band]` shape (*batch_shape, nrows).
+            mask_b_shape = (1,) * n_batch + (nrows, in_size)
+            accum = (jnp.asarray(masks[0].T.reshape(mask_b_shape))
+                     * data_full[..., 0][..., None])
+            for band in range(1, self.k):
+                mb = jnp.asarray(masks[band].T.reshape(mask_b_shape))
+                db = data_full[..., band][..., None]
+                accum = accum + mb * db
+            return accum
         if self.transposed:
             out = jnp.zeros(
                 (self.in_size,) + self.batch_shape + (self.out_size,),
