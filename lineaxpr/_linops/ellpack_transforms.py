@@ -418,15 +418,25 @@ def _(op, *, n, **params):
             if op.data.ndim == 0:
                 new_data = op.data  # scalar — invariant under new batch axis
             else:
-                new_data = jnp.broadcast_to(
-                    op.data_broadcast, new_batch + op.data_broadcast.shape)
+                # Prepend a singleton batch axis without materialising;
+                # data_broadcast will lazy-expand the size-1 axis to B at
+                # consumer sites. Preserves whatever compressed layout
+                # (full/rows_equal/cols_equal) op.data already carries.
+                new_data = op.data.reshape((1,) + op.data.shape)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
-                if isinstance(c, np.ndarray):
+                # Keep 1D cols 1D (shared across batch) per BE convention.
+                if isinstance(c, np.ndarray) and c.ndim == 1:
+                    new_in_cols.append(c)
+                elif isinstance(c, np.ndarray):
                     new_in_cols.append(np.broadcast_to(c, new_batch + c.shape).copy())
                 else:
-                    new_in_cols.append(jnp.broadcast_to(jnp.asarray(c),
-                                                       new_batch + jnp.asarray(c).shape))
+                    c_arr = jnp.asarray(c)
+                    if c_arr.ndim == 1:
+                        new_in_cols.append(c_arr)
+                    else:
+                        new_in_cols.append(jnp.broadcast_to(c_arr,
+                                                           new_batch + c_arr.shape))
             return BEllpack(
                 start_row=op.start_row, end_row=op.end_row,
                 in_cols=tuple(new_in_cols), data=new_data,
@@ -455,12 +465,10 @@ def _(op, *, n, **params):
             if op.data.ndim == 0:
                 new_data = op.data  # scalar — tile is a data no-op
             else:
-                # Data: (out, k) unbatched → (out, B, k) batched by
-                # broadcasting the new B-tile axis between out and k.
-                d2d = op.data_broadcast  # (out, k)
-                expanded = jnp.expand_dims(d2d, axis=-2)
-                target = d2d.shape[:-1] + (B,) + d2d.shape[-1:]
-                new_data = jnp.broadcast_to(expanded, target)
+                # Insert a singleton axis between out (now batch) and k
+                # without materialising the B-tile; data_broadcast will
+                # lazy-expand `(out, 1, k)` → `(out, B, k)` at consumers.
+                new_data = jnp.expand_dims(op.data, axis=-2)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, np.ndarray):
@@ -500,8 +508,10 @@ def _(op, *, n, **params):
             if op.data.ndim == 0:
                 new_data = op.data  # scalar — invariant under prepended batches
             else:
-                new_values_shape = prepend + op.data_broadcast.shape
-                new_data = jnp.broadcast_to(op.data_broadcast, new_values_shape)
+                # Prepend `len(prepend)` size-1 axes without materialising;
+                # data_broadcast lazy-expands at consumers.
+                new_data = op.data.reshape(
+                    (1,) * len(prepend) + op.data.shape)
             new_in_cols: list[ColArr] = []
             for c in op.in_cols:
                 if isinstance(c, slice):
@@ -684,8 +694,10 @@ def _(op, *, n, **params):
         if op.data.ndim == 0:
             new_values = op.data
         else:
-            new_values = jnp.broadcast_to(
-                op.data_broadcast, new_batch + op.data_broadcast.shape)
+            # Prepend `len(new_batch)` size-1 axes without materialising;
+            # data_broadcast lazy-expands to `new_batch + ...` at consumers.
+            new_values = op.data.reshape(
+                (1,) * len(new_batch) + op.data.shape)
         return BEllpack(
             start_row=op.start_row, end_row=op.end_row,
             in_cols=op.in_cols, data=new_values,
@@ -705,8 +717,10 @@ def _(op, *, n, **params):
         if op.data.ndim == 0:
             new_values = op.data
         else:
-            new_values = jnp.broadcast_to(
-                op.data_broadcast, prepend + op.data_broadcast.shape)
+            # Prepend `len(prepend)` size-1 axes without materialising;
+            # data_broadcast lazy-expands at consumers.
+            new_values = op.data.reshape(
+                (1,) * len(prepend) + op.data.shape)
         new_in_cols: list[ColArr] = []
         for c in op.in_cols:
             if c.ndim == 1:

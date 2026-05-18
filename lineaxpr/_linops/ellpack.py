@@ -180,17 +180,14 @@ class BEllpack:
         we assert.
         """
         assert self.is_singleton_row()
-        # Tile preserves "every row identical". Row-uniform layouts
-        # (scalar / rows_equal) already encode that — keep the stored
-        # tensor and let `nrows` grow. Per-row layouts (cols_equal /
-        # full) need a real broadcast.
-        kind = self._data_layout_kind()
-        if kind in ("scalar", "rows_equal"):
-            new_values = self.data
-        elif kind == "cols_equal":
-            new_values = jnp.broadcast_to(self.data, (target_rows, 1))
-        else:
-            new_values = jnp.broadcast_to(self.data, (target_rows, self.k))
+        # Tile preserves "every row identical". Keep storage compressed:
+        # the original `(1, k)` / `(1, 1)` / `()` data already encodes
+        # that semantic, and once `nrows` grows beyond 1 the layout
+        # classifier reclassifies (was 'full' for nrows=1, becomes
+        # 'rows_equal' for nrows>1 since tail (1, k) no longer matches
+        # (target_rows, k)) — `data_broadcast` then lazy-expands at
+        # consumer sites instead of materialising here.
+        new_values = self.data
         new_in_cols: list[ColArr] = []
         for c in self.in_cols:
             if isinstance(c, np.ndarray):
@@ -252,11 +249,9 @@ class BEllpack:
         scale-scalar, transpose, etc., when the redundant axis is
         absent).
         """
-        kind = self._data_layout_kind()
-        if kind == "full":
+        target = self.batch_shape + (self.nrows, self.k)
+        if self.data.shape == target:
             return self.data
-        full_tail = (self.nrows, self.k)
-        target = self.batch_shape + full_tail
         return jnp.broadcast_to(self.data, target)
 
     def todense(self):
