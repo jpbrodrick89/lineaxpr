@@ -412,9 +412,68 @@ def _process_reduce(reduce_eqn, def_map, builder):
     return result
 
 
+def _rewrite_div_to_mul_reciprocal(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+    """Pre-rewrite: replace each `div(a, b)` eqn with `mul(a, reciprocal(b))`.
+
+    Algebraic identity, no numeric change beyond fp associativity. Done as
+    a separate pre-pass before `rewrite_matmul_patterns` so the matmul
+    detector only has to know about `mul` (not `div`).
+
+    When `b` is itself a `broadcast_in_dim` output, the reciprocal is
+    pushed inside the bid: `reciprocal(bid(b_op)) → bid(reciprocal(b_op))`.
+    This preserves the bid structure that the matmul detector relies on:
+    `mul(bid_K(X), bid_V(reciprocal(cq_op)))` is a clean matmul pattern,
+    whereas `mul(bid_K(X), reciprocal(bid_V(cq)))` is not (the reciprocal
+    breaks the direct bid info).
+    """
+    def_map = _build_def_map(jaxpr)
+    new_eqns: list[jcore.JaxprEqn] = []
+    for eqn in jaxpr.eqns:
+        if eqn.primitive is not lax.div_p:
+            new_eqns.append(eqn)
+            continue
+        a, b = eqn.invars
+        # Determine where to compute the reciprocal: inside the bid if `b`
+        # is a bid output (so the matmul detector sees a bid output as
+        # the rhs factor), otherwise directly on `b`.
+        b_info = _bid_info(b, def_map) if isinstance(b, jcore.Var) else None
+        if b_info is not None:
+            b_op, b_bd, b_out_shape = b_info
+            recip_op_var = jcore.Var(b_op.aval)
+            new_eqns.append(jcore.new_jaxpr_eqn(
+                invars=[b_op], outvars=[recip_op_var],
+                primitive=lax.integer_pow_p,
+                params={'y': -1}, effects=set(),
+            ))
+            new_b_var = jcore.Var(eqn.invars[1].aval)
+            new_eqns.append(jcore.new_jaxpr_eqn(
+                invars=[recip_op_var], outvars=[new_b_var],
+                primitive=lax.broadcast_in_dim_p,
+                params={'shape': tuple(b_out_shape),
+                        'broadcast_dimensions': tuple(b_bd),
+                        'sharding': None},
+                effects=set(),
+            ))
+        else:
+            new_b_var = jcore.Var(eqn.invars[1].aval)
+            new_eqns.append(jcore.new_jaxpr_eqn(
+                invars=[b], outvars=[new_b_var],
+                primitive=lax.integer_pow_p,
+                params={'y': -1}, effects=set(),
+            ))
+        # Replace the div with a mul on (a, reciprocal_b).
+        new_eqns.append(jcore.new_jaxpr_eqn(
+            invars=[a, new_b_var], outvars=eqn.outvars,
+            primitive=lax.mul_p, params={}, effects=set(),
+        ))
+    return jaxpr.replace(eqns=new_eqns)
+
+
 def rewrite_matmul_patterns(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     """Pre-walk: rewrite reduce_sum chains that contain matmul-able sub-expressions
     to use dot_general for those parts."""
+    # First rewrite div → mul(reciprocal) so the matmul detector handles them.
+    jaxpr = _rewrite_div_to_mul_reciprocal(jaxpr)
     def_map = _build_def_map(jaxpr)
     builder = _Builder()
     remap: dict[jcore.Var, jcore.Var] = {}
