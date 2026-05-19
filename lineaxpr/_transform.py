@@ -375,8 +375,18 @@ def hessian(f, *, format: str = "dense"):
     format=format)`.
 
     Returns a function `(y) -> Hessian`.
+
+    Sum-of-squares fast path: if `f(y)` reduces to `sum(r(y)**2)` (or
+    `dot(r, r)`) at its scalar output, decomposes the Hessian as
+    `2 J^T J + 2 Σ_i r_i ∂²r_i/∂y∂y` — both halves computed in their
+    natural form without the AD chain hiding the J^T J structure. See
+    `lineaxpr._rules.lsq_decompose` for the pattern templates.
     """
+    from ._rules.lsq_decompose import sniff_sumsq, lsq_hessian_path
     def wrapped(y):
+        f_jaxpr = jax.make_jaxpr(f)(y)
+        if sniff_sumsq(f_jaxpr) is not None:
+            return lsq_hessian_path(f, y, format=format)
         _, lin = jax.linearize(jax.grad(f), y)
         return materialize(lin, y, format=format, symmetric=True)
     return wrapped
