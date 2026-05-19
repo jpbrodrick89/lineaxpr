@@ -486,6 +486,66 @@ def _(op, *, n, **params):
                 out_size=B, in_size=op.in_size,
                 batch_shape=new_batch, transposed=True,
             )
+        # Expand size-1 batch axes of an already-batched BE_T to the
+        # target shape, keeping the BE structural. Triggered by
+        # promote-driven shape broadcasts in `_add_rule` when one
+        # operand has batch=(1,) and another has batch=(N,). Without
+        # this path, the bid falls through to the
+        # `op.todense() + lax.broadcast_in_dim` final fallback and
+        # densifies the chain (DMN15103LS-class hessians lose the BE
+        # propagation through the squared-residual term).
+        if (op.n_batch >= 1
+                and tuple(full_bd_t) == tuple(range(len(op.shape)))
+                and len(full_shape_t) == len(op.shape)
+                and full_shape_t[0] == op.in_size
+                and full_shape_t[-1] == op.out_size):
+            new_batch_list = []
+            compat = True
+            for i in range(op.n_batch):
+                op_b = op.batch_shape[i]
+                tgt_b = int(full_shape_t[1 + i])
+                if op_b == tgt_b:
+                    new_batch_list.append(op_b)
+                elif op_b == 1:
+                    new_batch_list.append(tgt_b)
+                else:
+                    compat = False
+                    break
+            if compat and tuple(new_batch_list) != op.batch_shape:
+                new_batch = tuple(new_batch_list)
+                # Keep op.data unchanged — its size-1 batch axis lazy-
+                # expands to the target size via BE.data_broadcast at
+                # consumer sites. Same trick as the prepend-batch path
+                # above. For cols: 1D cols stay shared across batch;
+                # batched cols broadcast.
+                new_data = op.data
+                new_in_cols: list[ColArr] = []
+                for c in op.in_cols:
+                    if isinstance(c, slice):
+                        new_in_cols.append(c)  # pyrefly: ignore [bad-argument-type]
+                    elif isinstance(c, np.ndarray):
+                        if c.ndim == 1:
+                            new_in_cols.append(c)
+                        elif c.shape[:op.n_batch] == op.batch_shape:
+                            new_in_cols.append(np.broadcast_to(
+                                c, new_batch + c.shape[op.n_batch:]).copy())
+                        else:
+                            compat = False
+                            break
+                    else:
+                        c_arr = jnp.asarray(c)
+                        if c_arr.ndim == 1:
+                            new_in_cols.append(c_arr)
+                        else:
+                            new_in_cols.append(jnp.broadcast_to(
+                                c_arr, new_batch + c_arr.shape[op.n_batch:]))
+                if compat:
+                    return BEllpack(
+                        start_row=op.start_row, end_row=op.end_row,
+                        in_cols=tuple(new_in_cols), data=new_data,
+                        out_size=op.out_size, in_size=op.in_size,
+                        batch_shape=new_batch, transposed=True,
+                    )
         # Prepend leading batch axes to an already-batched BE_T (V-at-0
         # analogue of main's "Prepend leading batch axes" path). Used by
         # LUKSAN16LS step 22: BE_T(in=V, batch=(4,), out=49) bid'd to
