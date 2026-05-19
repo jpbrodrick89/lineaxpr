@@ -171,7 +171,10 @@ def main():
                     help="Skip the per-problem table; show aggregate stats + top-N only")
     args = ap.parse_args()
 
-    lx = _latest(rf"_{re.escape(args.tag)}\.json$")
+    # Accept hyphenated or underscored forms (--tag full-hessian vs
+    # full_hessian); files on disk use underscores.
+    tag_glob = args.tag.replace("-", "_")
+    lx = _latest(rf"_{re.escape(tag_glob)}\.json$")
     if lx is None:
         print(f"no lineaxpr JSON matching tag={args.tag!r}")
         return
@@ -181,7 +184,7 @@ def main():
     # (full-jaxhes, full-jaxhes-folded, full-asdex-dense, full-asdex-bcoo).
     if args.refs_tag is not None:
         ref_patterns = [args.refs_tag]
-    elif args.tag == "full":
+    elif args.tag in ("full", "full_hessian", "full-hessian"):
         ref_patterns = ["full-refs-jax", "full-jaxhes-jax",
                         "full-jaxhes-folded-jax", "full-asdex-jax",
                         "full-asdex-dense-jax", "full-asdex-bcoo-jax"]
@@ -212,8 +215,12 @@ def main():
     rows = []
     for p in problems:
         n = _n(lx_idx, p) or _n(refs_idx, p)
-        mat = _get(lx_idx, p, "mat") or _get(lx_idx, p, "materialize")
-        bcoo = _get(lx_idx, p, "bcoo") or _get(lx_idx, p, "bcoo_jacobian")
+        mat = (_get(lx_idx, p, "hessian")
+               or _get(lx_idx, p, "mat")
+               or _get(lx_idx, p, "materialize"))
+        bcoo = (_get(lx_idx, p, "bcoo_hessian")
+                or _get(lx_idx, p, "bcoo")
+                or _get(lx_idx, p, "bcoo_jacobian"))
         jh_unfold = _get(refs_idx, p, "jaxhes") or _get(refs_idx, p, "jax_hessian")
         jh_fold = _get(refs_idx, p, "jaxhes_folded") or _get(refs_idx, p, "jax_hessian_folded")
         jh_min = min((v for v in [jh_unfold, jh_fold] if v is not None), default=None)

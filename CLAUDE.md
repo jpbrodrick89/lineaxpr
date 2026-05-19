@@ -149,15 +149,15 @@ full picture on how EAGER_CONSTANT_FOLDING + closure-y interact.
 **Also critical**: macOS-native unfolded full-sweep runs have ~3×
 cross-problem contamination on dense-pattern problems (TABLE8, EXPLIN,
 EG2). Don't cite regression numbers from
-`.benchmarks/Darwin-*/*_full.json` smaller than ~3×. For clean unfolded
+`.benchmarks/Darwin-*/*_full*.json` smaller than ~3×. For clean unfolded
 numbers use `USE_CONTAINER=1 NO_EAGER=1 bash benchmarks/run_bench.sh
---full` (saves under `.benchmarks/Linux-*/`). Folded container runs are
-clean by default. Details + diagnostic scripts in
+--full-hessian` (saves under `.benchmarks/Linux-*/`). Folded container
+runs are clean by default. Details + diagnostic scripts in
 `docs/BENCH_HARNESS_NOTES.md`.
 
 **Container + full sweep OOM workaround**: `USE_CONTAINER=1 ...
---full` in a single invocation OOMs the Docker Desktop VM around
-test #118 (accumulated JAX / XLA state from ~500 concurrent
+--full-hessian` in a single invocation OOMs the Docker Desktop VM
+around test #118 (accumulated JAX / XLA state from ~500 concurrent
 parametrizations exceeds the default 12 GB VM limit). Use the
 committed chunked runner instead — splits the sweep by abstract
 problem class so each chunk is a fresh container invocation, and runs
@@ -271,11 +271,13 @@ benchmarks/run_bench.sh` (~45 s, saves
    `uv run python -m benchmarks.merge_chunks <sha> {folded,linux}`.
 
 7. **Generate plots** — after merging,
-   `uv run python -m benchmarks.plots --tag full --platform Linux`
+   `uv run python -m benchmarks.plots --tag full_hessian --platform Linux`
    (jax*min baseline) followed by the same command with
    `--baseline asdex_bcoo`. Plus `--problem-filter unconstrained`
    variants for publication. Outputs under `benchmarks/plots/`:
-   `abs`, `ratio_vs*_`, `scatter*vs*_`, `_large_\*` sub-variants.
+   `abs`, `ratio_vs*_`, `scatter*vs*_`, `_large_\*`sub-variants.
+The legacy`--tag full` (test_materialize/test_bcoo_jacobian)
+   still works for plotting historical pre-2026-05-19 data.
 
 8. **Check full-sweep regressions** via
    `uv run python -m benchmarks.diff_full <prev>.json <new>.json`
@@ -312,7 +314,14 @@ bash benchmarks/run_bench.sh
 # Reference bench (jax.hessian / asdex; tagged by JAX version, rerun only on upstream update):
 bash benchmarks/run_bench.sh --refs
 
-# Full sweep: lineaxpr on all ~275 sif2jax problems (~10 min, per-commit):
+# Full sweep — public API (lineaxpr.hessian / lineaxpr.bcoo_hessian).
+# This is what you want for per-commit perf tracking — it goes through the
+# LSQ fast path + symmetric=True flag. Saves to `*_full_hessian*.json`.
+bash benchmarks/run_bench.sh --full-hessian
+
+# Legacy full sweep (test_materialize / test_bcoo_jacobian — bypasses the
+# LSQ fast path and `symmetric=True`). Saves to `*_full*.json`. Kept only
+# for historical comparison against pre-2026-05-19 sweeps.
 bash benchmarks/run_bench.sh --full
 
 # Full refs sweep: jax.hessian + asdex across all problems (~30 min, rarely rerun):
@@ -320,7 +329,8 @@ bash benchmarks/run_bench.sh --full-refs
 
 # View combined report with min(folded, unfolded) as the jax baseline:
 uv run python -m benchmarks.report --tag lineaxpr   # curated table
-uv run python -m benchmarks.report --tag full --summary  # full with aggregate stats
+uv run python -m benchmarks.report --tag full_hessian --summary  # public-API full sweep
+uv run python -m benchmarks.report --tag full --summary          # legacy materialize sweep
 
 # Other modes: --curated (5-way), --highn (n>2500)
 # Add USE_CONTAINER=1 for EAGER_CONSTANT_FOLDING=TRUE release parity.

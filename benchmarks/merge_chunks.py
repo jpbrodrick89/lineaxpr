@@ -1,15 +1,17 @@
 """Merge chunked full-sweep JSONs into a single combined JSON that
-`plots.py`'s `_latest_matching(r"_full(_folded)?.json$")` can discover.
+`plots.py`'s `_latest_matching(r"_full_hessian(_folded)?\\.json$")` can
+discover.
 
 Usage:
   uv run python -m benchmarks.merge_chunks <short_sha> folded   # folded run
   uv run python -m benchmarks.merge_chunks <short_sha> linux    # unfolded run
 
-Discovers `NNNN_<sha>_full_<tag>_<class>.json` chunks in the Linux
-platform dir produced by `run_full_chunked.sh` and concatenates their
-`benchmarks` arrays. Writes with historical naming: `_full_folded.json`
-for folded, `_full.json` (no `_linux` suffix) for unfolded — matches
-the tags `plots.py` looks for."""
+Discovers `NNNN_<sha>_full_hessian_<tag>_<class>.json` chunks in the
+Linux platform dir produced by `run_full_chunked.sh` and concatenates
+their `benchmarks` arrays. Writes with merged naming:
+`_full_hessian_folded.json` for folded, `_full_hessian.json` (no
+`_linux` suffix) for unfolded — matches the tags `plots.py` looks for.
+"""
 from __future__ import annotations
 import json, re, sys
 from pathlib import Path
@@ -36,7 +38,7 @@ def _next_counter(plat):
 def main():
     sha, tag = sys.argv[1], sys.argv[2]  # tag = "folded" or "linux"
     plat = _plat_dir()
-    chunks = sorted(plat.glob(f"*_{sha}_full_{tag}_*.json"))
+    chunks = sorted(plat.glob(f"*_{sha}_full_hessian_{tag}_*.json"))
     if not chunks:
         raise SystemExit(f"no chunks for {sha}/{tag}")
     print(f"merging {len(chunks)} chunks")
@@ -50,7 +52,7 @@ def main():
             merged["benchmarks"] = list(d.get("benchmarks", []))
         else:
             merged["benchmarks"].extend(d.get("benchmarks", []))
-    suffix = "_full_folded" if tag == "folded" else "_full"
+    suffix = "_full_hessian_folded" if tag == "folded" else "_full_hessian"
     out = plat / f"{_next_counter(plat):04d}_{sha}{suffix}.json"
     out.open("w").write(json.dumps(merged, indent=2) + "\n")
     print(f"wrote {out.name} ({len(merged['benchmarks'])} benchmarks)")

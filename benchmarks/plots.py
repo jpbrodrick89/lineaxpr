@@ -48,6 +48,11 @@ PLOT_DIR = Path(__file__).resolve().parent / "plots"
 
 # Canonical method names users can request (plus aliases).
 METHOD_ALIASES = {
+    # Legacy `materialize` / `bcoo_jacobian` aliases — kept for reading
+    # old _full*.json files. New runs use `hessian` / `bcoo_hessian`
+    # (test names test_hessian / test_bcoo_hessian, sweep tag
+    # _full_hessian). LSQ fast path + symmetric=True flag make the two
+    # numerically distinct so we keep both keyspaces.
     "mat": "materialize",
     "materialize": "materialize",
     "bcoo": "bcoo_jacobian",
@@ -60,6 +65,12 @@ METHOD_ALIASES = {
     "materialize_min": "materialize_min",
     "bcoo_min": "bcoo_jacobian_min",  # synthesized
     "bcoo_jacobian_min": "bcoo_jacobian_min",
+    "hessian": "hessian",
+    "bcoo_hessian": "bcoo_hessian",
+    "hessian_folded": "hessian_folded",
+    "bcoo_hessian_folded": "bcoo_hessian_folded",
+    "hessian_min": "hessian_min",
+    "bcoo_hessian_min": "bcoo_hessian_min",
     "jaxhes": "jax_hessian",
     "jax_hessian": "jax_hessian",
     "jax": "jax_hessian",
@@ -75,17 +86,23 @@ METHOD_ALIASES = {
     "asdex_dense_min": "asdex_dense_min",
 }
 
-# Plot style registry — keep consistent across figures. Labels use the
-# public API names (lineaxpr.hessian / lineaxpr.bcoo_hessian) even
-# though the test function names are test_materialize / test_bcoo_jacobian —
-# users recognize the API, not the internal test names.
+# Plot style registry — keep consistent across figures. New canonical
+# method names are `hessian` / `bcoo_hessian` (from `test_full_hessian.py`,
+# tag `_full_hessian*`). The legacy `materialize` / `bcoo_jacobian`
+# entries stay so plots regenerated from historical JSONs still render.
 METHOD_STYLE = {
-    "materialize":           dict(label="lineaxpr.hessian (unfolded)",              color="C0", linestyle="--"),
-    "bcoo_jacobian":         dict(label="lineaxpr.bcoo_hessian (unfolded)",         color="C1", linestyle="--"),
-    "materialize_folded":    dict(label="lineaxpr.hessian (folded)",                color="C0", linestyle="-."),
-    "bcoo_jacobian_folded":  dict(label="lineaxpr.bcoo_hessian (folded)",           color="C1", linestyle="-."),
-    "materialize_min":       dict(label="lineaxpr.hessian (best of folded/unfolded)",      color="C0", linestyle="-"),
-    "bcoo_jacobian_min":     dict(label="lineaxpr.bcoo_hessian (best of folded/unfolded)", color="C1", linestyle="-"),
+    "hessian":               dict(label="lineaxpr.hessian (unfolded)",              color="C0", linestyle="--"),
+    "bcoo_hessian":          dict(label="lineaxpr.bcoo_hessian (unfolded)",         color="C1", linestyle="--"),
+    "hessian_folded":        dict(label="lineaxpr.hessian (folded)",                color="C0", linestyle="-."),
+    "bcoo_hessian_folded":   dict(label="lineaxpr.bcoo_hessian (folded)",           color="C1", linestyle="-."),
+    "hessian_min":           dict(label="lineaxpr.hessian (best of folded/unfolded)",      color="C0", linestyle="-"),
+    "bcoo_hessian_min":      dict(label="lineaxpr.bcoo_hessian (best of folded/unfolded)", color="C1", linestyle="-"),
+    "materialize":           dict(label="lineaxpr.materialize legacy (unfolded)",              color="C6", linestyle="--"),
+    "bcoo_jacobian":         dict(label="lineaxpr.materialize(bcoo) legacy (unfolded)",       color="C7", linestyle="--"),
+    "materialize_folded":    dict(label="lineaxpr.materialize legacy (folded)",                color="C6", linestyle="-."),
+    "bcoo_jacobian_folded":  dict(label="lineaxpr.materialize(bcoo) legacy (folded)",          color="C7", linestyle="-."),
+    "materialize_min":       dict(label="lineaxpr.materialize legacy (best of folded/unfolded)",      color="C6", linestyle="-"),
+    "bcoo_jacobian_min":     dict(label="lineaxpr.materialize(bcoo) legacy (best of folded/unfolded)", color="C7", linestyle="-"),
     "jax_hessian":           dict(label="jax.hessian (unfolded)",                   color="C2", linestyle="--"),
     "jax_hessian_folded":    dict(label="jax.hessian (folded)",                     color="C2", linestyle="-."),
     "jax_min":               dict(label="jax.hessian (best of folded/unfolded)",    color="C3", linestyle="-"),
@@ -179,21 +196,30 @@ def load_runs(lineaxpr_tag: str, refs_tag: str | None = None,
     Refs may live in per-method files (full-jaxhes, full-jaxhes-folded,
     full-asdex-dense, full-asdex-bcoo) as well as in the combined
     full-refs. All are loaded and merged."""
+    # Map a top-level lineaxpr_tag to its folded-companion suffix.
+    folded_tag = {
+        "full": "full_folded",
+        "full_hessian": "full_hessian_folded",
+        "full-hessian": "full_hessian_folded",
+    }.get(lineaxpr_tag)
+    base_tag_for_glob = lineaxpr_tag.replace("-", "_")
+
     if sha is not None:
         # Pin to a specific commit's bench files (used to regenerate
         # historical plots after a load_runs fix).
         lx_path = _latest_matching(
-            rf"_{re.escape(sha)}_{re.escape(lineaxpr_tag)}\.json$"
+            rf"_{re.escape(sha)}_{re.escape(base_tag_for_glob)}\.json$"
         )
         lx_folded_path = (
-            _latest_matching(rf"_{re.escape(sha)}_full_folded\.json$")
-            if lineaxpr_tag == "full" else None
+            _latest_matching(rf"_{re.escape(sha)}_{re.escape(folded_tag)}\.json$")
+            if folded_tag else None
         )
     else:
-        lx_path = _latest_matching(rf"_{re.escape(lineaxpr_tag)}\.json$")
-        lx_folded_path = None
-        if lineaxpr_tag == "full":
-            lx_folded_path = _latest_matching(r"_full_folded\.json$")
+        lx_path = _latest_matching(rf"_{re.escape(base_tag_for_glob)}\.json$")
+        lx_folded_path = (
+            _latest_matching(rf"_{re.escape(folded_tag)}\.json$")
+            if folded_tag else None
+        )
 
     refs_paths = []
     if refs_tag is not None:
@@ -230,7 +256,7 @@ def load_runs(lineaxpr_tag: str, refs_tag: str | None = None,
         # with the unfolded ones under distinct method names.
         folded_idx = _index(lx_folded_path)
         for (prob, method), val in folded_idx.items():
-            if method in ("materialize", "bcoo_jacobian"):
+            if method in ("materialize", "bcoo_jacobian", "hessian", "bcoo_hessian"):
                 idx[(prob, f"{method}_folded")] = val
             else:
                 idx[(prob, method)] = val
@@ -269,6 +295,7 @@ def load_runs(lineaxpr_tag: str, refs_tag: str | None = None,
     problems = {p for (p, _) in idx}
     for p in problems:
         for base in ("jax_hessian", "materialize", "bcoo_jacobian",
+                     "hessian", "bcoo_hessian",
                      "asdex_bcoo", "asdex_dense"):
             u = idx.get((p, base))
             f = idx.get((p, f"{base}_folded"))
@@ -463,8 +490,9 @@ def _canonicalise_methods(method_spec: str | None, default: list[str]) -> list[s
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tag", default="full",
-                    help="Lineaxpr bench tag (default: full; also: lineaxpr, curated)")
+    ap.add_argument("--tag", default="full_hessian",
+                    help="Lineaxpr bench tag (default: full_hessian; "
+                         "also: full (legacy materialize), lineaxpr, curated)")
     ap.add_argument("--refs-tag", default=None,
                     help="Refs tag (default: matches --tag; full→full-refs-jax, "
                          "else refs-jax)")
@@ -514,10 +542,14 @@ def main():
     if lx is None:
         return 1
 
-    methods = _canonicalise_methods(
-        args.methods,
-        default=["bcoo_jacobian_min", "materialize_min", "asdex_bcoo", "jax_min"],
-    )
+    # Default method set depends on the tag: new `full_hessian` plots
+    # compare against `hessian` / `bcoo_hessian`; legacy `full` plots
+    # keep using `materialize` / `bcoo_jacobian`.
+    if "hessian" in args.tag:
+        default_methods = ["bcoo_hessian_min", "hessian_min", "asdex_bcoo", "jax_min"]
+    else:
+        default_methods = ["bcoo_jacobian_min", "materialize_min", "asdex_bcoo", "jax_min"]
+    methods = _canonicalise_methods(args.methods, default=default_methods)
     runs = {m: times_for(idx, m) for m in methods}
 
     baseline_method = METHOD_ALIASES.get(args.baseline, args.baseline)

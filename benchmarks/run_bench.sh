@@ -3,7 +3,12 @@
 #
 # Per-commit (rerun every commit, git-ignored locally):
 #   bash benchmarks/run_bench.sh                 # lineaxpr on 16 curated problems
-#   bash benchmarks/run_bench.sh --full          # lineaxpr on all ~200 sif2jax problems
+#   bash benchmarks/run_bench.sh --full          # legacy lineaxpr (materialize)
+#                                                  on all ~200 sif2jax problems
+#   bash benchmarks/run_bench.sh --full-hessian  # lineaxpr.hessian / bcoo_hessian
+#                                                  on all ~200 sif2jax problems
+#                                                  (LSQ fast path + symmetric=True;
+#                                                  not comparable to --full)
 #   bash benchmarks/run_bench.sh --curated       # curated 5-way (lineaxpr + jax + asdex)
 #   bash benchmarks/run_bench.sh --highn         # high-n sweep (n > 2500)
 #
@@ -58,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --curated)             MODE="curated"; shift ;;
     --highn)               MODE="highn"; shift ;;
     --full)                MODE="full"; shift ;;
+    --full-hessian)        MODE="full-hessian"; shift ;;
     --full-refs)           MODE="full-refs"; shift ;;
     --full-jaxhes)         MODE="full-jaxhes"; shift ;;
     --full-jaxhes-folded)  MODE="full-jaxhes-folded"; shift ;;
@@ -76,6 +82,7 @@ JAX_VERSION="$(uv run python -c 'import jax; print(jax.__version__)' 2>/dev/null
 # lineaxpr methods: materialize + bcoo_jacobian (per-commit).
 # reference methods: jax.hessian (folded+unfolded) + asdex (dense+bcoo).
 LINEAXPR_FILTER='test_materialize or test_bcoo_jacobian'
+LINEAXPR_HESSIAN_FILTER='test_hessian or test_bcoo_hessian'
 REFS_FILTER='test_jax_hessian or test_jax_hessian_folded or test_asdex_dense or test_asdex_bcoo'
 
 # Per-method bench caps (each reference method has a different practical
@@ -117,6 +124,20 @@ case "$MODE" in
       NAME="${SHORT_SHA}_full"
     fi
     SELECT=(benchmarks/test_full.py -k "$LINEAXPR_FILTER")
+    ;;
+  full-hessian)
+    # lineaxpr public-API sweep: lineaxpr.hessian / lineaxpr.bcoo_hessian.
+    # Naming mirrors `full` (folded / linux / default macOS) but with
+    # `_full_hessian` instead of `_full` so the new files don't collide
+    # with the legacy `materialize` / `bcoo_jacobian` numbers.
+    if [[ "${EAGER_CONSTANT_FOLDING:-}" == "true" || "${EAGER_CONSTANT_FOLDING:-}" == "1" ]]; then
+      NAME="${SHORT_SHA}_full_hessian_folded"
+    elif [[ "${USE_CONTAINER:-0}" == "1" && "${NO_EAGER:-0}" == "1" ]]; then
+      NAME="${SHORT_SHA}_full_hessian_linux"
+    else
+      NAME="${SHORT_SHA}_full_hessian"
+    fi
+    SELECT=(benchmarks/test_full_hessian.py -k "$LINEAXPR_HESSIAN_FILTER")
     ;;
   full-refs)
     # Combined; prone to long wall-clock if any single method has a big-n
