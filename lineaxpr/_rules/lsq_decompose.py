@@ -5,9 +5,23 @@ Math: for `f = sum_i r_i(y)^2`, the Hessian decomposes as
 
     H[a,b] = 2 (J^T J)[a,b] + 2 sum_i r_i * d2r_i/dy_a dy_b
 
-The Gauss-Newton term `J^T J` is a single dense GEMM over the
-`(m, n)` Jacobian `J = dr/dy`. The residual-times-Hessian term is
-recovered exactly via
+The Gauss-Newton term `J^T J` is computed structurally when the
+walker exposes `J` as a `transposed=True` BEllpack (most CUTEst LS
+problems have banded residual gradients):
+
+  * `_gram_bellpack_from_walker_linop`: produces a BEllpack output
+    when `k_gram < n` — the typical banded Hessian case (LUKSAN-class,
+    BROYDN3DLS, DRCAV1LQ, ...). The combined `_add_rule(BE, BE)` then
+    stays structural through the residual-term combine.
+  * `_gram_bcoo_from_walker_linop`: BCOO-with-duplicates fallback
+    when the BE output would be wider than dense (BDQRTIC's globally-
+    coupled last column gives one dense Hessian row → `k_gram = n`,
+    BE has no advantage; BCOO scatter is still much cheaper than the
+    dense `m × n²` matmul that materialises an `(m, n)` J intermediate).
+  * Dense `dot_general` fallback for the residue (ArrayImpl walker
+    outputs e.g. DMN15103LS, MISRA1DLS — walker already densified).
+
+The residual-times-Hessian term is recovered exactly via
 
     Σ_i r_i * d2r_i/dy_a dy_b = Hessian_y[ dot(r(y), stop_gradient(r(y))) ]
 
@@ -98,33 +112,160 @@ def extract_residual_jaxpr(closed_jaxpr, r_var) -> jcore.ClosedJaxpr:
     return jcore.ClosedJaxpr(new_jaxpr, closed_jaxpr.consts)
 
 
-def _gram_bcoo_from_walker_linop(linop, n: int) -> sparse.BCOO | None:
-    """Compute `J^T @ J` as a BCOO when the walker's raw LinOp has
-    exploitable band structure. Returns None for layouts we don't
-    handle structurally (caller falls back to dense `J.T @ J`).
+def _gram_bellpack_from_walker_linop(linop, n: int):
+    """Compute `J^T @ J` as a T=True BEllpack when the walker's raw
+    LinOp has exploitable band structure. Returns None for layouts
+    we don't handle structurally (caller falls back to dense matmul).
 
-    The walker's raw output for `jacfwd(r)` is "J^T" — a LinOp of
+    The walker's raw output for `jacfwd(r)` is `J^T` — a LinOp of
     shape `(n, m)` where each "row" along the trailing m-axis
-    represents a residual's gradient w.r.t. y. For a T=True
-    unbatched BEllpack with `k` bands and m residual rows:
+    represents a residual's gradient w.r.t. `y`. For a T=True
+    unbatched BEllpack with `k` bands and `m` residual rows:
 
       L[v, m] = Σ_{b: in_cols[b][m] == v} data[m, b]
 
-    So  L @ L^T [v1, v2] = Σ_m L[v1, m] L[v2, m]
-                        = Σ_{b1, b2} Σ_m
-                            (cols[b1][m]==v1) (cols[b2][m]==v2)
-                            data[m, b1] data[m, b2]
+    So  L @ L^T [i, j] = Σ_m L[i, m] L[j, m]
+                       = Σ_{m, b1, b2: cols[b1][m]==i, cols[b2][m]==j}
+                           data[m, b1] data[m, b2]
 
-    Emitted as a BCOO with `k * k * m` entries (one per `(m, b1, b2)`
-    triple) scattered at `(cols[b1][m], cols[b2][m])`. Duplicates are
-    left for `bcoo.todense()`'s `at[...].add` to sum at the boundary
-    — segment_sum dedup at this stage would force a global sort over
-    k²·m index pairs, which dominates the scatter cost for tight bands.
+    Output as a T=True BE with shape `(n, n)`, `k_gram` bands. We
+    group source `(m, b1, b2)` triples by `j = cols[b2][m]` (the
+    out-col index of T=True BE storage); within each `j`, unique
+    `i = cols[b1][m]` values get slots. `k_gram = max_j |{unique i for j}|`.
 
-    Cost gate: when `k * k * m > n * n`, the BCOO duplicate set is at
-    least as wide as the dense Hessian — densifying via plain matmul
-    is no worse and avoids the index-pair scatter overhead. Return
-    None in that regime.
+    Requirements & gates:
+    - All `in_cols` must be static (`np.ndarray` or `slice`) so the
+      slot assignment can be computed at trace time. Traced cols
+      bail out to None.
+    - `k_gram` must be smaller than `n` (else the BE storage of
+      `(n, k_gram)` data + `k_gram * n` cols is no smaller than a
+      dense `(n, n)`).
+    - The output matches H_res's T=True flag (raw walker linop on
+      `lin_in_r` for typical sum-of-squares problems), so the
+      downstream `_add_rule` dispatches BE+BE structurally without
+      a flag-promote densification.
+    """
+    from .._linops import BEllpack
+    if not (isinstance(linop, BEllpack)
+            and linop.transposed
+            and linop.n_batch == 0
+            and linop.v_axis is None
+            and linop.in_size == n):
+        return None
+    m = linop.out_size
+    k = linop.k
+    # k²·m source entries — if their dense (n²) target can't shrink
+    # below dense the BE has no advantage. Quick rejection before the
+    # static-cols work.
+    if k * k * m > n * n:
+        return None
+
+    # Require all-static cols. Traced cols would need dynamic-shape
+    # grouping; out of scope for this cycle.
+    resolved: list = []
+    for c in linop.in_cols:
+        if isinstance(c, slice):
+            resolved.append(
+                np.arange(c.start or 0, c.stop or m, c.step or 1,
+                          dtype=np.int64))
+        elif isinstance(c, np.ndarray):
+            resolved.append(c.astype(np.int64))
+        else:
+            return None
+
+    cols_mk = np.stack(resolved, axis=-1)                  # (m, k)
+    src_i = np.broadcast_to(cols_mk[:, :, None],
+                            (m, k, k)).reshape(-1)         # cols[b1][m]
+    src_j = np.broadcast_to(cols_mk[:, None, :],
+                            (m, k, k)).reshape(-1)         # cols[b2][m]
+    src_valid = (src_i >= 0) & (src_j >= 0)
+
+    # Sort by `(j, i)` to group sources by out-col `j`. Use a packed
+    # key for `np.unique`'s stable lex ordering.
+    pair_key = (src_j.astype(np.int64) * n
+                + src_i.astype(np.int64))
+    pair_key = np.where(src_valid, pair_key, -1)
+    unique_keys, inverse = np.unique(pair_key, return_inverse=True)
+    # Strip the -1 sentinel bucket if it exists (sources that were
+    # invalid get mapped to a parking slot at the end of `seg_ids`).
+    sentinel_present = unique_keys.size > 0 and unique_keys[0] == -1
+    if sentinel_present:
+        keep_keys = unique_keys[1:]
+        inverse = inverse - 1  # invalid sources land at -1 → parking
+    else:
+        keep_keys = unique_keys
+    num_unique = keep_keys.size
+    if num_unique == 0:
+        return None
+    # Unique (j, i) decomposed.
+    unique_j = (keep_keys // n).astype(np.int64)
+    unique_i = (keep_keys % n).astype(np.int64)
+
+    # k_gram = max unique-i count over all j's.
+    j_counts = np.bincount(unique_j, minlength=n)
+    k_gram = int(j_counts.max()) if j_counts.size else 0
+    if k_gram == 0 or k_gram >= n:
+        # k_gram == n means BE = dense storage; let dense matmul handle.
+        return None
+
+    # Assign each unique pair to a slot in its j-column. Since
+    # `np.unique` returns globally sorted keys and we sorted by
+    # `j*n+i`, pairs with the same j are contiguous and already
+    # i-sorted. `slot = ordinal_within_j_group`.
+    j_starts = np.concatenate([[0], np.cumsum(j_counts)])  # (n+1,)
+    unique_slot = (np.arange(num_unique).astype(np.int64)
+                   - j_starts[unique_j])                   # (num_unique,)
+
+    # Build the BE's `in_cols`: for each band b, a length-n array
+    # giving the V-index (= i) at out-col j for slot b. -1 sentinels
+    # for j's that don't fill all k_gram slots.
+    cols_be = np.full((k_gram, n), -1, dtype=np.int64)
+    cols_be[unique_slot, unique_j] = unique_i
+
+    # Build the source → output-slot mapping. `inverse` maps each
+    # valid source to a unique-pair index in [0, num_unique); invalid
+    # sources land at -1 (we route to a parking segment at the end).
+    parking = n * k_gram
+    # output_flat_idx for valid sources, parking for invalid.
+    target_for_unique = (unique_j * k_gram + unique_slot)  # (num_unique,)
+    src_target = np.where(
+        inverse >= 0,
+        target_for_unique[np.clip(inverse, 0, num_unique - 1)],
+        parking,
+    )
+
+    # Runtime: scatter the outer-product values into the (n*k_gram + 1)
+    # buckets, then slice off the parking bucket.
+    outer = linop.data[:, :, None] * linop.data[:, None, :]  # (m, k, k)
+    seg_ids = jnp.asarray(src_target)
+    flat_vals = outer.reshape(-1)
+    aggregated = jax.ops.segment_sum(
+        flat_vals, seg_ids, num_segments=parking + 1)
+    data_be = aggregated[:parking].reshape(n, k_gram)
+
+    return BEllpack(
+        start_row=0, end_row=n,
+        in_cols=tuple(cols_be[b] for b in range(k_gram)),
+        data=data_be,
+        out_size=n, in_size=n,
+        batch_shape=(),
+        transposed=True,
+    )
+
+
+def _gram_bcoo_from_walker_linop(linop, n: int):
+    """BCOO-with-duplicates fallback for `_gram_bellpack_*` when the
+    BE output would have `k_gram >= n` (storage no better than dense).
+
+    Emits `k²·m` outer-product entries with raw duplicates — downstream
+    `_add_rule(BE, BCOO)` densifies anyway, but `BCOO.todense()` via
+    `at[...].add` is still cheaper than the dense `m × n²` matmul on
+    problems where the walker output is BE (the matmul materialises a
+    `(m, n)` J intermediate; we scatter `(m, k, k)` directly into the
+    `(n, n)` output). Targeted at problems whose Hessian has a globally-
+    coupled column (e.g. BDQRTIC's `y_{n-1}` participates in every
+    residual) so the gram has at least one dense row — those problems
+    fail the BE gate but still benefit from skipping the dense matmul.
     """
     from .._linops import BEllpack
     if not (isinstance(linop, BEllpack)
@@ -136,10 +277,10 @@ def _gram_bcoo_from_walker_linop(linop, n: int) -> sparse.BCOO | None:
     m = linop.out_size
     k = linop.k
     if k * k * m > n * n:
-        return None  # densify is cheaper
+        return None
 
-    # Resolve cols to (m,) int arrays (static np or traced jnp).
     resolved: list = []
+    all_static = True
     for c in linop.in_cols:
         if isinstance(c, slice):
             resolved.append(
@@ -148,25 +289,35 @@ def _gram_bcoo_from_walker_linop(linop, n: int) -> sparse.BCOO | None:
         elif isinstance(c, np.ndarray):
             resolved.append(c.astype(np.int64))
         else:
+            all_static = False
             resolved.append(jnp.asarray(c, dtype=jnp.int64))
-    # Stack to (m, k). jnp.asarray on a static np.ndarray returns
-    # a traced array under jit but keeps the values constant in HLO.
-    cols_mk = jnp.stack([jnp.asarray(c) for c in resolved], axis=-1)
 
-    # (m, k, k) values + index pairs. The `broadcast_to` for rows /
-    # cols emits no data — XLA holds the (m, k) index array once and
-    # uses it twice via index arithmetic during the BCOO build.
-    outer = linop.data[:, :, None] * linop.data[:, None, :]
+    outer = linop.data[:, :, None] * linop.data[:, None, :]  # (m, k, k)
+
+    if all_static:
+        cols_np = np.stack(resolved, axis=-1)
+        rows_np = np.broadcast_to(cols_np[:, :, None], (m, k, k))
+        cols2_np = np.broadcast_to(cols_np[:, None, :], (m, k, k))
+        valid_np = (rows_np >= 0) & (cols2_np >= 0)
+        # Mask invalid entries to (0, 0) — value is already zero per the
+        # outer-product, but stitching here keeps indices in-range.
+        rows_np = np.where(valid_np, rows_np, 0)
+        cols2_np = np.where(valid_np, cols2_np, 0)
+        outer = jnp.where(jnp.asarray(valid_np), outer, 0.0)
+        indices = jnp.asarray(
+            np.stack([rows_np.reshape(-1), cols2_np.reshape(-1)],
+                     axis=-1))
+        return sparse.BCOO(
+            (outer.reshape(-1), indices), shape=(n, n))
+
+    # Traced cols path
+    cols_mk = jnp.stack([jnp.asarray(c) for c in resolved], axis=-1)
     rows = jnp.broadcast_to(cols_mk[:, :, None], (m, k, k))
     cols = jnp.broadcast_to(cols_mk[:, None, :], (m, k, k))
-
-    # Sentinel `-1` cols (BE's "no entry in this band slot" marker)
-    # mask out — zero the value and pin the index to a valid slot.
     valid = (rows >= 0) & (cols >= 0)
     rows = jnp.where(valid, rows, 0)
     cols = jnp.where(valid, cols, 0)
     outer = jnp.where(valid, outer, 0.0)
-
     indices = jnp.stack([rows.reshape(-1), cols.reshape(-1)], axis=-1)
     return sparse.BCOO(
         (outer.reshape(-1), indices), shape=(n, n))
@@ -188,9 +339,9 @@ def lsq_hessian_path(f, y, *, format: str = "dense"):
     via `materialize`'s smart-densify when the J^T J piece saturates.
     """
     # Import locally to avoid cycles with `_transform`.
-    from .._transform import bcoo_hessian as _bcoo_hessian
     from .._transform import sparsify as _sparsify
     from .._linops import Identity
+    from .add import _add_rule
 
     f_jaxpr = jax.make_jaxpr(f)(y)
     r_var = sniff_sumsq(f_jaxpr)
@@ -230,12 +381,19 @@ def lsq_hessian_path(f, y, *, format: str = "dense"):
     J_linop = _sparsify(
         jax.vmap(lin, in_axes=-1, out_axes=0))(
         Identity(n, dtype=y.dtype))
-    H_gn_bcoo = _gram_bcoo_from_walker_linop(J_linop, n)
-    if H_gn_bcoo is not None:
-        # Densify at the boundary — the residual term below is dense
-        # and we need to add them. Future cycle: keep H_gn BCOO if
-        # H_res can also stay sparse.
-        H_gn = 2.0 * H_gn_bcoo.todense()
+    H_gn_be = _gram_bellpack_from_walker_linop(J_linop, n)
+    from .._linops.base import scale_scalar as _scale_scalar
+    if H_gn_be is not None:
+        # BE Gram — best case. `_add_rule(BE_T, BE_T)` below combines
+        # structurally with the typical T=True diagonal-ish H_res.
+        H_gn = _scale_scalar(H_gn_be, 2.0)
+    elif (H_gn_bcoo := _gram_bcoo_from_walker_linop(J_linop, n)) is not None:
+        # BE Gram declined (k_gram >= n — Hessian has at least one
+        # dense row, e.g. BDQRTIC's `y_{n-1}` global coupling). Fall
+        # to BCOO-with-duplicates: faster than dense matmul because
+        # we scatter `k²·m` outer-product entries directly rather
+        # than materialise the `(m, n)` dense J intermediate.
+        H_gn = 2.0 * H_gn_bcoo
     else:
         # Dense fallback — densify the walker output we already have
         # rather than re-walking via `_jacfwd`. For ArrayImpl walker
@@ -274,22 +432,47 @@ def lsq_hessian_path(f, y, *, format: str = "dense"):
     # var (deferred — see TODO). Trace-time exception caught at the
     # outer jit's first `.lower()`, so no runtime overhead in either
     # branch.
+    # Residual term: skip `materialize`'s boundary (which converts to
+    # BCOO/dense) and grab the raw walker LinOp. This keeps Diagonal /
+    # BEllpack forms intact so `_add_rule` can dispatch structurally
+    # against H_gn (also raw) — matching produces a sparse-preserving
+    # combined Hessian rather than densifying twice.
     try:
-        H_res_lx = _bcoo_hessian(lin_in_r)(y)
-        if hasattr(H_res_lx, 'todense'):
-            H_res_lx = H_res_lx.todense()
-        H_res = 2.0 * H_res_lx
+        _, lin_r = jax.linearize(jax.grad(lin_in_r), y)
+        H_res_raw = _sparsify(
+            jax.vmap(lin_r, in_axes=-1, out_axes=0))(
+            Identity(n, dtype=y.dtype))
+        # Scale by 2: BE/Diagonal/BCOO via `scale_scalar` singledispatch,
+        # ndarray via scalar mul.
+        from .._linops.base import scale_scalar as _scale_scalar
+        try:
+            H_res = _scale_scalar(H_res_raw, 2.0)
+        except NotImplementedError:
+            H_res = 2.0 * H_res_raw  # ndarray fallback
     except Exception:
         H_res = 2.0 * jax.hessian(lin_in_r)(y)
 
-    H = H_gn + H_res
-    if format == 'bcoo':
-        # GN term `J^T J` is dense in general (its sparsity depends on
-        # J's column-overlap structure, which for typical LS problems
-        # collapses to fully dense). `materialize`'s smart-densify path
-        # returns dense ndarray when nse >= n*n, so the LS-fast-path
-        # output matches that contract by returning dense here too.
-        # Callers expecting BCOO from `bcoo_hessian` get the same
-        # densified result they'd have got from the legacy path.
-        pass
+    # Combine via the lineaxpr add rule so mixed forms (BCOO + dense,
+    # BCOO + BCOO, dense + dense) promote and dispatch consistently.
+    # For BDQRTIC-class problems where both halves are BCOO this
+    # preserves end-to-end sparsity — matching the pre-LSQ-commit
+    # `nse_manifest` entries that the legacy LSQ path used to wipe out
+    # by densifying H_gn.
+    H = _add_rule([H_gn, H_res], [True, True], n)
+
+    # Boundary: match `materialize`'s smart-densify contract.
+    # - format='dense': always return ndarray
+    # - format='bcoo' : keep BCOO unless nse >= prod(shape) (strictly
+    #   worse than dense; same gate `materialize` applies)
+    if format == 'dense':
+        if hasattr(H, 'todense'):
+            H = H.todense()
+        return H
+    # format == 'bcoo'
+    if isinstance(H, sparse.BCOO):
+        if H.nse >= int(np.prod(H.shape)):
+            return H.todense()
+        return H
+    if hasattr(H, 'to_bcoo'):
+        return H.to_bcoo()
     return H

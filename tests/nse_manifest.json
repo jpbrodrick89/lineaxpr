@@ -12,6 +12,11 @@
       "nse": 34988,
       "group": "bounded"
     },
+    "BDQRTIC": {
+      "n": 5000,
+      "nse": 254800,
+      "group": "unconstrained"
+    },
     "BIGGSC4": {
       "n": 4,
       "nse": 4,
@@ -20,6 +25,11 @@
     "BOX": {
       "n": 1000,
       "nse": 9000,
+      "group": "unconstrained"
+    },
+    "BROYDN3DLS": {
+      "n": 5000,
+      "nse": 29994,
       "group": "unconstrained"
     },
     "BROYDN7D": {
@@ -92,6 +102,11 @@
       "nse": 772,
       "group": "quadratic"
     },
+    "COATING": {
+      "n": 134,
+      "nse": 3434,
+      "group": "unconstrained"
+    },
     "COSINE": {
       "n": 100,
       "nse": 298,
@@ -100,6 +115,11 @@
     "CRAGGLVY": {
       "n": 5000,
       "nse": 24990,
+      "group": "unconstrained"
+    },
+    "CYCLIC3LS": {
+      "n": 502,
+      "nse": 4008,
       "group": "unconstrained"
     },
     "DENSCHNE": {
@@ -240,6 +260,16 @@
     "DQRTIC": {
       "n": 5000,
       "nse": 5000,
+      "group": "unconstrained"
+    },
+    "DRCAV1LQ": {
+      "n": 4489,
+      "nse": 407169,
+      "group": "unconstrained"
+    },
+    "DRCAV2LQ": {
+      "n": 4489,
+      "nse": 407169,
       "group": "unconstrained"
     },
     "EDENSCH": {
@@ -417,6 +447,31 @@
       "nse": 608,
       "group": "unconstrained"
     },
+    "LUKSAN13LS": {
+      "n": 98,
+      "nse": 836,
+      "group": "unconstrained"
+    },
+    "LUKSAN14LS": {
+      "n": 98,
+      "nse": 484,
+      "group": "unconstrained"
+    },
+    "LUKSAN15LS": {
+      "n": 100,
+      "nse": 1672,
+      "group": "unconstrained"
+    },
+    "LUKSAN16LS": {
+      "n": 100,
+      "nse": 1376,
+      "group": "unconstrained"
+    },
+    "LUKSAN17LS": {
+      "n": 100,
+      "nse": 788,
+      "group": "unconstrained"
+    },
     "NASH": {
       "n": 72,
       "nse": 96,
@@ -561,6 +616,11 @@
       "n": 2002,
       "nse": 2002,
       "group": "quadratic"
+    },
+    "YATP1LS": {
+      "n": 440,
+      "nse": 19280,
+      "group": "unconstrained"
     },
     "_SYN_SCATTER_COMPACT_DUP": {
       "n": 100,
