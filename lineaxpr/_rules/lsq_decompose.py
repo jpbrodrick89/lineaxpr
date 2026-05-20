@@ -382,32 +382,39 @@ def lsq_hessian_path(f, y, *, format: str = "dense"):
         jax.vmap(lin, in_axes=-1, out_axes=0))(
         Identity(n, dtype=y.dtype))
     # LSQ-helpfulness gate.
-    # The split-into-`J^T J + residual` only beats the pre-LSQ walker
-    # when the walker would densify `J` (e.g. DMN15103LS: dense walker
-    # output -> 20ms; LSQ path -> 1.7ms). When the walker exposes `J`
-    # as a structured LinOp (BEllpack / Diagonal / BCOO), the pre-LSQ
-    # walker's add_any rules handle the full Hessian with fewer
-    # duplicates than our separate `H_gn + H_res` produces. Empirically
-    # measured (laptop, 2026-05-20):
     #
-    #                   pre-LSQ nse   LSQ nse   pre-LSQ-t   LSQ-t
-    #   LUKSAN13LS         608           836      10us       22us  worse
-    #   LUKSAN15LS        1080          1672      29us       46us  worse
-    #   BDQRTIC@500     10,420        25,300      38us       59us  worse
-    #   COATING          2,300         3,434      67us       72us  worse
-    #   BROYDN3DLS      54,992        29,994     130us      121us  marginal
-    #   DRCAV1LQ       713,349       407,169    1.34ms     1.22ms  marginal
+    # The split-into-`J^T J + residual` beats the pre-LSQ walker in
+    # two regimes:
     #
-    # Gate: when `J_linop` is BE / Diagonal / BCOO, return None and
-    # let `_transform.hessian` fall through to the regular materialize
-    # path. We keep LSQ for the `J=ArrayImpl` case (DMN15103LS-class)
-    # where the walker has already densified internally.
+    #   (a) `J=ArrayImpl` — the walker has densified `J` internally,
+    #       so the explicit dense-GEMM `J^T J` plus a separate walk
+    #       of `lin_in_r` is far cheaper than walking the full chain
+    #       (DMN15103LS: 20ms -> 1.7ms).
+    #
+    #   (b) `J=BE` AND BE Gram succeeds AND `H_res` is also BE — the
+    #       structural BE Gram emits a BE, and `_add_rule(BE, BE)`
+    #       fuses overlapping band positions for free. Recovers
+    #       BROYDN3DLS-class wins (29994 vs pre-LSQ 54992 = 1.83x
+    #       nse reduction).
+    #
+    # Otherwise (J=BCOO, BE Gram declines, H_res is BCOO) the
+    # split-and-combine produces more BCOO duplicates than the
+    # unified walker pass. Fall back.
     from .._linops.base import LinOpProtocol
-    if isinstance(J_linop, (LinOpProtocol, sparse.BCOO)):
-        return None  # caller falls back to pre-LSQ materialize
+    from .._linops.base import scale_scalar as _scale_scalar
+    from .._linops import BEllpack
+
+    if isinstance(J_linop, sparse.BCOO):
+        # BCOO J — no structural Gram path; pre-LSQ wins.
+        return None
 
     H_gn_be = _gram_bellpack_from_walker_linop(J_linop, n)
-    from .._linops.base import scale_scalar as _scale_scalar
+    if H_gn_be is None and isinstance(J_linop, LinOpProtocol):
+        # BE Gram declined (k_gram >= n: dense Hessian rows from a
+        # globally-coupled J column, e.g. BDQRTIC's `y_{n-1}`).
+        # The BCOO-with-duplicates fallback would just lose vs the
+        # pre-LSQ walker for these.
+        return None
     if H_gn_be is not None:
         # BE Gram — best case. `_add_rule(BE_T, BE_T)` below combines
         # structurally with the typical T=True diagonal-ish H_res.
@@ -467,15 +474,24 @@ def lsq_hessian_path(f, y, *, format: str = "dense"):
         H_res_raw = _sparsify(
             jax.vmap(lin_r, in_axes=-1, out_axes=0))(
             Identity(n, dtype=y.dtype))
-        # Scale by 2: BE/Diagonal/BCOO via `scale_scalar` singledispatch,
-        # ndarray via scalar mul.
-        from .._linops.base import scale_scalar as _scale_scalar
+    except Exception:
+        H_res_raw = None
+    if H_res_raw is None:
+        H_res = 2.0 * jax.hessian(lin_in_r)(y)
+    else:
+        # Gate (b): when H_gn is BE but H_res is BCOO, the BE+BCOO
+        # combine via `_add_rule` densifies and concatenates indices —
+        # net result has duplicates that the pre-LSQ unified walker
+        # didn't produce. Bail to pre-LSQ. (LUKSAN13/15/16/17 and
+        # COATING fall here: their `lin_in_r` walk drops to BCOO at
+        # a `pad(interior=1)` eqn early in the chain.)
+        if (isinstance(H_gn, BEllpack)
+                and isinstance(H_res_raw, sparse.BCOO)):
+            return None
         try:
             H_res = _scale_scalar(H_res_raw, 2.0)
         except NotImplementedError:
             H_res = 2.0 * H_res_raw  # ndarray fallback
-    except Exception:
-        H_res = 2.0 * jax.hessian(lin_in_r)(y)
 
     # Combine via the lineaxpr add rule so mixed forms (BCOO + dense,
     # BCOO + BCOO, dense + dense) promote and dispatch consistently.
