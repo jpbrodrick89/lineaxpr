@@ -381,6 +381,31 @@ def lsq_hessian_path(f, y, *, format: str = "dense"):
     J_linop = _sparsify(
         jax.vmap(lin, in_axes=-1, out_axes=0))(
         Identity(n, dtype=y.dtype))
+    # LSQ-helpfulness gate.
+    # The split-into-`J^T J + residual` only beats the pre-LSQ walker
+    # when the walker would densify `J` (e.g. DMN15103LS: dense walker
+    # output -> 20ms; LSQ path -> 1.7ms). When the walker exposes `J`
+    # as a structured LinOp (BEllpack / Diagonal / BCOO), the pre-LSQ
+    # walker's add_any rules handle the full Hessian with fewer
+    # duplicates than our separate `H_gn + H_res` produces. Empirically
+    # measured (laptop, 2026-05-20):
+    #
+    #                   pre-LSQ nse   LSQ nse   pre-LSQ-t   LSQ-t
+    #   LUKSAN13LS         608           836      10us       22us  worse
+    #   LUKSAN15LS        1080          1672      29us       46us  worse
+    #   BDQRTIC@500     10,420        25,300      38us       59us  worse
+    #   COATING          2,300         3,434      67us       72us  worse
+    #   BROYDN3DLS      54,992        29,994     130us      121us  marginal
+    #   DRCAV1LQ       713,349       407,169    1.34ms     1.22ms  marginal
+    #
+    # Gate: when `J_linop` is BE / Diagonal / BCOO, return None and
+    # let `_transform.hessian` fall through to the regular materialize
+    # path. We keep LSQ for the `J=ArrayImpl` case (DMN15103LS-class)
+    # where the walker has already densified internally.
+    from .._linops.base import LinOpProtocol
+    if isinstance(J_linop, (LinOpProtocol, sparse.BCOO)):
+        return None  # caller falls back to pre-LSQ materialize
+
     H_gn_be = _gram_bellpack_from_walker_linop(J_linop, n)
     from .._linops.base import scale_scalar as _scale_scalar
     if H_gn_be is not None:

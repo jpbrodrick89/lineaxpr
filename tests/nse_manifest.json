@@ -14,7 +14,7 @@
     },
     "BDQRTIC": {
       "n": 5000,
-      "nse": 254800,
+      "nse": 104920,
       "group": "unconstrained"
     },
     "BIGGSC4": {
@@ -29,7 +29,7 @@
     },
     "BROYDN3DLS": {
       "n": 5000,
-      "nse": 29994,
+      "nse": 54992,
       "group": "unconstrained"
     },
     "BROYDN7D": {
@@ -104,7 +104,7 @@
     },
     "COATING": {
       "n": 134,
-      "nse": 3434,
+      "nse": 2300,
       "group": "unconstrained"
     },
     "COSINE": {
@@ -119,7 +119,7 @@
     },
     "CYCLIC3LS": {
       "n": 502,
-      "nse": 4008,
+      "nse": 4508,
       "group": "unconstrained"
     },
     "DENSCHNE": {
@@ -264,12 +264,12 @@
     },
     "DRCAV1LQ": {
       "n": 4489,
-      "nse": 407169,
+      "nse": 713349,
       "group": "unconstrained"
     },
     "DRCAV2LQ": {
       "n": 4489,
-      "nse": 407169,
+      "nse": 713349,
       "group": "unconstrained"
     },
     "EDENSCH": {
@@ -402,6 +402,31 @@
       "nse": 8,
       "group": "quadratic"
     },
+    "HS88": {
+      "n": 2,
+      "nse": 2,
+      "group": "quadratic"
+    },
+    "HS89": {
+      "n": 3,
+      "nse": 3,
+      "group": "quadratic"
+    },
+    "HS90": {
+      "n": 4,
+      "nse": 4,
+      "group": "quadratic"
+    },
+    "HS91": {
+      "n": 5,
+      "nse": 5,
+      "group": "quadratic"
+    },
+    "HS92": {
+      "n": 6,
+      "nse": 6,
+      "group": "quadratic"
+    },
     "INDEF": {
       "n": 5000,
       "nse": 24994,
@@ -449,27 +474,32 @@
     },
     "LUKSAN13LS": {
       "n": 98,
-      "nse": 836,
+      "nse": 608,
       "group": "unconstrained"
     },
     "LUKSAN14LS": {
       "n": 98,
-      "nse": 484,
+      "nse": 544,
       "group": "unconstrained"
     },
     "LUKSAN15LS": {
       "n": 100,
-      "nse": 1672,
+      "nse": 1080,
       "group": "unconstrained"
     },
     "LUKSAN16LS": {
       "n": 100,
-      "nse": 1376,
+      "nse": 1568,
       "group": "unconstrained"
     },
     "LUKSAN17LS": {
       "n": 100,
-      "nse": 788,
+      "nse": 980,
+      "group": "unconstrained"
+    },
+    "LUKSAN21LS": {
+      "n": 100,
+      "nse": 1692,
       "group": "unconstrained"
     },
     "NASH": {
@@ -492,6 +522,21 @@
       "nse": 34996,
       "group": "unconstrained"
     },
+    "NONMSQRT": {
+      "n": 4900,
+      "nse": 347900,
+      "group": "unconstrained"
+    },
+    "QING": {
+      "n": 100,
+      "nse": 100,
+      "group": "unconstrained"
+    },
+    "QINGB": {
+      "n": 5,
+      "nse": 5,
+      "group": "bounded"
+    },
     "QUARTC": {
       "n": 5000,
       "nse": 5000,
@@ -506,6 +551,11 @@
       "n": 2050,
       "nse": 12292,
       "group": "bounded"
+    },
+    "SBRYBND": {
+      "n": 5000,
+      "nse": 1519360,
+      "group": "unconstrained"
     },
     "SPARSINE": {
       "n": 5000,
@@ -619,7 +669,7 @@
     },
     "YATP1LS": {
       "n": 440,
-      "nse": 19280,
+      "nse": 18080,
       "group": "unconstrained"
     },
     "_SYN_SCATTER_COMPACT_DUP": {

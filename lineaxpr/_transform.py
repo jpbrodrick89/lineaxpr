@@ -386,7 +386,12 @@ def hessian(f, *, format: str = "dense"):
     def wrapped(y):
         f_jaxpr = jax.make_jaxpr(f)(y)
         if sniff_sumsq(f_jaxpr) is not None:
-            return lsq_hessian_path(f, y, format=format)
+            # LSQ path's helpfulness gate may return None (when the
+            # walker exposes J structurally — pre-LSQ materialize is
+            # cheaper than LSQ-decompose-plus-recombine on those).
+            result = lsq_hessian_path(f, y, format=format)
+            if result is not None:
+                return result
         _, lin = jax.linearize(jax.grad(f), y)
         return materialize(lin, y, format=format, symmetric=True)
     return wrapped
