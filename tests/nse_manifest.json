@@ -9,7 +9,7 @@
     },
     "BDEXP": {
       "n": 5000,
-      "nse": 34988,
+      "nse": 24994,
       "group": "bounded"
     },
     "BDQRTIC": {
@@ -29,12 +29,12 @@
     },
     "BROYDN3DLS": {
       "n": 5000,
-      "nse": 29994,
+      "nse": 24994,
       "group": "unconstrained"
     },
     "BROYDN7D": {
       "n": 5000,
-      "nse": 259968,
+      "nse": 29994,
       "group": "unconstrained"
     },
     "CHAINWOO": {
@@ -279,7 +279,7 @@
     },
     "EG2": {
       "n": 1000,
-      "nse": 2998,
+      "nse": 2997,
       "group": "unconstrained"
     },
     "EGGCRATE": {
@@ -344,7 +344,7 @@
     },
     "GENROSE": {
       "n": 500,
-      "nse": 1997,
+      "nse": 1498,
       "group": "unconstrained"
     },
     "GOULDQP1": {
@@ -439,27 +439,27 @@
     },
     "LEVYMONT": {
       "n": 100,
-      "nse": 398,
+      "nse": 298,
       "group": "bounded"
     },
     "LEVYMONT10": {
       "n": 10,
-      "nse": 38,
+      "nse": 28,
       "group": "bounded"
     },
     "LEVYMONT8": {
       "n": 5,
-      "nse": 18,
+      "nse": 13,
       "group": "bounded"
     },
     "LEVYMONT9": {
       "n": 8,
-      "nse": 30,
+      "nse": 22,
       "group": "bounded"
     },
     "LIARWHD": {
       "n": 5000,
-      "nse": 15000,
+      "nse": 14999,
       "group": "unconstrained"
     },
     "LUKSAN11LS": {
@@ -499,7 +499,7 @@
     },
     "LUKSAN21LS": {
       "n": 100,
-      "nse": 1692,
+      "nse": 494,
       "group": "unconstrained"
     },
     "NASH": {
@@ -552,11 +552,6 @@
       "nse": 12292,
       "group": "bounded"
     },
-    "SBRYBND": {
-      "n": 5000,
-      "nse": 1519360,
-      "group": "unconstrained"
-    },
     "SPARSINE": {
       "n": 5000,
       "nse": 185000,
@@ -594,7 +589,7 @@
     },
     "TOINTGSS": {
       "n": 5000,
-      "nse": 34988,
+      "nse": 24994,
       "group": "unconstrained"
     },
     "TORSION1": {

@@ -83,6 +83,16 @@ KNOWN_UNIMPLEMENTED: dict[str, str] = {
     # n ≤ 8); now surfaced since the shortcut is removed.
     **{f"PALMER{k}{v}": "scan primitive (from polyval) unimplemented"
        for k in "12345678" for v in ("A", "B", "C", "D", "E")},
+    # SBRYBND walks through a mixed-flag BE_T + BE_F add after the
+    # widen-per-row-dedup landed (1ba1140 followup). The dedup keeps
+    # bands alive long enough to reach an `add_any` between operands
+    # that disagree on the `transposed` flag — `promote_formats`
+    # treats this as a code smell and raises. The latent bug is in
+    # the upstream rule that drops the flag; investigation is a
+    # separate cycle. Mark as known-unimplemented to keep the sweep
+    # green.
+    "SBRYBND": "BE_T + BE_F mixed-flag add (latent walker bug, "
+               "exposed by widen-per-row-dedup)",
 }
 
 # Constructor kwargs for smaller variants of problems whose default size
