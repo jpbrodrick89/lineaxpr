@@ -83,16 +83,12 @@ KNOWN_UNIMPLEMENTED: dict[str, str] = {
     # n ≤ 8); now surfaced since the shortcut is removed.
     **{f"PALMER{k}{v}": "scan primitive (from polyval) unimplemented"
        for k in "12345678" for v in ("A", "B", "C", "D", "E")},
-    # SBRYBND walks through a mixed-flag BE_T + BE_F add after the
-    # widen-per-row-dedup landed (1ba1140 followup). The dedup keeps
-    # bands alive long enough to reach an `add_any` between operands
-    # that disagree on the `transposed` flag — `promote_formats`
-    # treats this as a code smell and raises. The latent bug is in
-    # the upstream rule that drops the flag; investigation is a
-    # separate cycle. Mark as known-unimplemented to keep the sweep
-    # green.
-    "SBRYBND": "BE_T + BE_F mixed-flag add (latent walker bug, "
-               "exposed by widen-per-row-dedup)",
+    # SBRYBND reaches an `add_any(BE_T, BE_F)` mixed-transposed-flag
+    # operands case in `promote_formats` — a latent walker bug
+    # exposed by the cols-equal-at-slice dedup keeping BEs alive
+    # longer. The upstream rule dropping `transposed` (or putting V
+    # at the wrong axis) is a separate investigation cycle.
+    "SBRYBND": "BE_T + BE_F mixed-flag add (latent walker bug)",
 }
 
 # Constructor kwargs for smaller variants of problems whose default size
@@ -274,6 +270,7 @@ def test_sif2jax_correctness_and_nse(param):
         # check it agrees. ~30 LSQ-pattern problems out of ~200, so
         # the extra compile happens on a bounded subset.
         from lineaxpr._rules.lsq_decompose import sniff_sumsq
+        S_lsq = None  # set when LSQ pattern matched
         if sniff_sumsq(jax.make_jaxpr(f)(y)) is not None:
             S_lsq = jax.jit(lineaxpr.bcoo_hessian(f))(y)
             S_lsq_d = S_lsq.todense() if hasattr(S_lsq, 'todense') else S_lsq
@@ -326,9 +323,11 @@ def test_sif2jax_correctness_and_nse(param):
             f"smart-densify should have caught this."
         )
 
-    # nse regression. Manifest is keyed by bare class name; for
-    # size-overridden problems the recorded nse is the override's
-    # smaller-n nse, not the default-n.
+    # nse regression. The manifest tracks the public-API nse, so
+    # use `S_lsq` (from `lineaxpr.bcoo_hessian`) when LSQ matched —
+    # that's the user-facing output. For non-LSQ problems fall back
+    # to `S` (the shared-linearize materialize result).
+    nse_S = S_lsq if S_lsq is not None else S
     manifest = _load_manifest()
     entry = manifest.get(name)
     if entry is not None:
@@ -344,12 +343,12 @@ def test_sif2jax_correctness_and_nse(param):
         # Sparsity regression: a problem recorded in the manifest
         # was previously a BCOO. If it now densifies, structural
         # paths got lost — fail loudly so we notice.
-        assert isinstance(S, sparse.BCOO), (
+        assert isinstance(nse_S, sparse.BCOO), (
             f"{name}: previously emitted BCOO (manifest nse={recorded_nse}, "
             f"n={n}) but now densified — structural sparsity regression."
         )
-        assert S.nse <= recorded_nse, (
-            f"{name}: nse regressed {recorded_nse} → {S.nse} (n={n}). "
+        assert nse_S.nse <= recorded_nse, (
+            f"{name}: nse regressed {recorded_nse} → {nse_S.nse} (n={n}). "
             f"If this increase is intentional (trade-off justified), "
             f"bump `tests/nse_manifest.json`."
         )

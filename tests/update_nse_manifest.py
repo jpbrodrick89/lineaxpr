@@ -81,17 +81,7 @@ def main():
 
         try:
             import lineaxpr as _lx
-            # Mirror `test_sif2jax_sweep`'s materialize-via-shared-
-            # linearize call exactly — `bcoo_hessian` goes through the
-            # LSQ fast path which produces different (sometimes
-            # smaller) nse than the materialize-path the sweep uses.
-            # The manifest must match what the sweep emits, so use the
-            # same path here.
-            @jax.jit
-            def _compute_S(y):
-                _, hvp = jax.linearize(jax.grad(f), y)
-                return _lx.materialize(hvp, y, format='bcoo', symmetric=True)
-            S = _compute_S(y)
+            S = jax.jit(_lx.bcoo_hessian(f))(y)
         except Exception as e:
             skipped_error += 1
             print(f"  skip {name}: {type(e).__name__}: {str(e)[:60]}")

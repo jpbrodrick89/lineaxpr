@@ -9,7 +9,7 @@
     },
     "BDEXP": {
       "n": 5000,
-      "nse": 24994,
+      "nse": 34988,
       "group": "bounded"
     },
     "BDQRTIC": {
@@ -29,12 +29,12 @@
     },
     "BROYDN3DLS": {
       "n": 5000,
-      "nse": 24994,
+      "nse": 29994,
       "group": "unconstrained"
     },
     "BROYDN7D": {
       "n": 5000,
-      "nse": 29994,
+      "nse": 44992,
       "group": "unconstrained"
     },
     "CHAINWOO": {
@@ -119,7 +119,7 @@
     },
     "CYCLIC3LS": {
       "n": 502,
-      "nse": 4508,
+      "nse": 4008,
       "group": "unconstrained"
     },
     "DENSCHNE": {
@@ -279,7 +279,7 @@
     },
     "EG2": {
       "n": 1000,
-      "nse": 2997,
+      "nse": 2998,
       "group": "unconstrained"
     },
     "EGGCRATE": {
@@ -314,17 +314,17 @@
     },
     "FLETBV3M": {
       "n": 5000,
-      "nse": 14998,
+      "nse": 14999,
       "group": "unconstrained"
     },
     "FLETCBV2": {
       "n": 5000,
-      "nse": 14998,
+      "nse": 14999,
       "group": "unconstrained"
     },
     "FLETCBV3": {
       "n": 5000,
-      "nse": 14998,
+      "nse": 14999,
       "group": "unconstrained"
     },
     "FLETCHCR": {
@@ -344,7 +344,7 @@
     },
     "GENROSE": {
       "n": 500,
-      "nse": 1498,
+      "nse": 1997,
       "group": "unconstrained"
     },
     "GOULDQP1": {
@@ -439,27 +439,32 @@
     },
     "LEVYMONT": {
       "n": 100,
-      "nse": 298,
+      "nse": 399,
       "group": "bounded"
     },
     "LEVYMONT10": {
       "n": 10,
-      "nse": 28,
+      "nse": 39,
+      "group": "bounded"
+    },
+    "LEVYMONT7": {
+      "n": 4,
+      "nse": 15,
       "group": "bounded"
     },
     "LEVYMONT8": {
       "n": 5,
-      "nse": 13,
+      "nse": 19,
       "group": "bounded"
     },
     "LEVYMONT9": {
       "n": 8,
-      "nse": 22,
+      "nse": 31,
       "group": "bounded"
     },
     "LIARWHD": {
       "n": 5000,
-      "nse": 14999,
+      "nse": 15000,
       "group": "unconstrained"
     },
     "LUKSAN11LS": {
@@ -499,7 +504,7 @@
     },
     "LUKSAN21LS": {
       "n": 100,
-      "nse": 494,
+      "nse": 594,
       "group": "unconstrained"
     },
     "NASH": {
@@ -589,7 +594,7 @@
     },
     "TOINTGSS": {
       "n": 5000,
-      "nse": 24994,
+      "nse": 34988,
       "group": "unconstrained"
     },
     "TORSION1": {

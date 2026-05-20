@@ -297,16 +297,6 @@ def _add_be_dedup(vals, first, n):
 
     K_total = sum(v.k for v in vals)
 
-    def _col_key(c):
-        if _is_static_col(c):
-            # Concrete jax.Array → np.asarray for `.tobytes()`. D→H once
-            # per col on GPU; lets dedup also fire across concrete-jax cols.
-            cn = c if isinstance(c, np.ndarray) else np.asarray(c)
-            return ("np", cn.shape, cn.tobytes())
-        if isinstance(c, slice):
-            return ("slc", c.start, c.stop, c.step)
-        return ("id", id(c))  # traced — won't group
-
     group_cols: list = []
     key_to_group: dict = {}
     inverse = np.empty(K_total, dtype=np.intp)
@@ -434,137 +424,114 @@ def _add_be_dedup(vals, first, n):
     ), n)
 
 
-def _be_widen_dedup_per_row(vals, first, n):
-    """Widen BE bands across operands with per-row col deduplication.
+def _col_key(c):
+    """Hash key for `BEllpack.in_cols` entries — `tobytes`-equality for
+    static (np / concrete-jax) cols, slice tuple for slices, `id(...)`
+    for traced (won't group, but doesn't false-merge either)."""
+    if _is_static_col(c):
+        cn = c if isinstance(c, np.ndarray) else np.asarray(c)
+        return ("np", cn.shape, cn.tobytes())
+    if isinstance(c, slice):
+        return ("slc", c.start, c.stop, c.step)
+    return ("id", id(c))
 
-    The naive widen (concat all bands across operands) preserves k=Σk_i
-    but admits per-row col duplicates when two bands from different
-    operands point to the same primal index at the same row. BE allows
-    this (todense sums at conflicting positions), but the resulting
-    BE violates the "distinct cols per row" invariant that downstream
-    structural rules rely on — when sliced to a small row range,
-    `_add_be_dedup` exposes the duplicates as band-key matches and
-    reports a `merged_ov.k` smaller than `max(ep1.k, ep2.k)`, which
-    breaks the overlap-merge's head/tail padding.
 
-    Per-row dedup at widen produces a tight BE: for each row, unique
-    cols across all bands get one slot; data at duplicate positions
-    sums via `segment_sum`. Returns None when cols aren't all static
-    (can't compute the slot assignment at trace time).
+def _dedup_be_cols_equal(be):
+    """Consolidate bands of `be` whose full col-arrays are identical
+    AND drop any band whose cols are entirely sentinel (`-1`).
+
+    BE-validity (bands pairwise distinct at full row range, no all-
+    sentinel bands) can be violated transiently after a slice: two
+    bands of the source BE that differed only outside the sliced
+    range become full-col-equal on the slice, and a band whose
+    nonzero entries were all in the sliced-out rows becomes
+    all-sentinel after slicing. Producing rules elsewhere call this
+    on slice output so downstream consumers see a clean BE.
+
+    Cheap: one `_col_key` hash per band and one `all(-1)` check via
+    a single `tobytes`-comparison-friendly path; only mutates `data`
+    when at least one group is non-trivial or a band is dropped.
+    Returns the input unchanged when all bands are kept distinct.
     """
-    # Batched cols not implemented — they're 2D `(*batch, nrows)`
-    # which the (k_total, nrows) stacking below doesn't accept.
-    if first.n_batch != 0:
-        return None
-    all_static = all(
-        isinstance(c, np.ndarray) and c.ndim == 1
-        for v in vals for c in v.in_cols)
-    if not all_static:
-        return None
+    if be.k == 0:
+        return be
+    # Identify all-sentinel bands. Static cols (np.ndarray / slice)
+    # can be checked at trace time; traced cols can't, so they're
+    # always kept.
+    def _all_sentinel(c):
+        if isinstance(c, np.ndarray):
+            return bool((c < 0).all())
+        if isinstance(c, slice):
+            return False  # slices encode `[start, stop)`, never sentinel
+        return False  # traced col — assume non-sentinel
+    keep_mask = [not _all_sentinel(c) for c in be.in_cols]
 
-    nrows = first.nrows
-    # Stack all bands' cols into (k_total, nrows) static np array.
-    cols_kn = np.stack(
-        [c.astype(np.int64) for v in vals for c in v.in_cols], axis=0)
-    k_total = cols_kn.shape[0]
-    if k_total == 0 or nrows == 0:
-        return None
+    if be.k == 1:
+        if keep_mask[0]:
+            return be
+        # Single all-sentinel band → empty BE. Replace with a
+        # `(nrows, 0)` data tensor and an empty in_cols.
+        empty_data = jnp.zeros(
+            be.batch_shape + (be.nrows, 0), dtype=be.dtype)
+        return BEllpack(
+            be.start_row, be.end_row,
+            (), empty_data,
+            be.out_size, be.in_size,
+            batch_shape=be.batch_shape,
+            transposed=be.transposed,
+        )
 
-    # Encode (col, row) into one key per (band, row). Sentinels
-    # (col<0) become a per-row parking key — they don't share a slot
-    # with valid entries, and contribute zero data via the segment_sum
-    # parking bucket below.
-    rows_kn = np.broadcast_to(
-        np.arange(nrows, dtype=np.int64), (k_total, nrows))
-    valid_mask = cols_kn >= 0
-    valid_keys = cols_kn * (nrows + 1) + rows_kn
-    # Single parking bucket; sentinel sources route here and their
-    # data lands in a slot we discard below.
-    parking_key = np.int64(-1)
-    keys = np.where(valid_mask, valid_keys, parking_key)
-    flat_keys = keys.reshape(-1)
+    # Group kept bands by `_col_key`. Dropped bands skip the group
+    # accounting entirely.
+    groups: dict = {}
+    band_to_group = np.full(be.k, -1, dtype=np.intp)
+    for b, c in enumerate(be.in_cols):
+        if not keep_mask[b]:
+            continue
+        key = _col_key(c)
+        g = groups.get(key)
+        if g is None:
+            g = len(groups)
+            groups[key] = g
+        band_to_group[b] = g
+    new_k = len(groups)
+    if new_k == be.k:
+        return be  # no dedup AND no sentinel drops — bands distinct
+    if new_k == 0:
+        # All bands were all-sentinel; same shape as the k=1 drop case.
+        empty_data = jnp.zeros(
+            be.batch_shape + (be.nrows, 0), dtype=be.dtype)
+        return BEllpack(
+            be.start_row, be.end_row,
+            (), empty_data,
+            be.out_size, be.in_size,
+            batch_shape=be.batch_shape,
+            transposed=be.transposed,
+        )
 
-    unique_keys, inverse_flat = np.unique(flat_keys, return_inverse=True)
-    has_parking = bool(unique_keys.size and unique_keys[0] == parking_key)
-    # Drop the parking bucket from the unique set; reindex sentinel
-    # sources to a parking slot AFTER the real slots.
-    if has_parking:
-        # Real (col, row) pairs only
-        real_keys = unique_keys[1:]
-        # Shift inverse: parking was at index 0 → goes to k_new*nrows
-        # (parking slot); real entries shift by -1.
-    else:
-        real_keys = unique_keys
-    num_real = real_keys.size
-
-    # Decode (col, row) for real uniques.
-    unique_cols_arr = (real_keys // (nrows + 1)).astype(np.int64)
-    unique_rows_arr = (real_keys % (nrows + 1)).astype(np.int64)
-
-    # Count unique cols per row → k_new = max.
-    row_counts = np.bincount(
-        unique_rows_arr.astype(np.intp), minlength=nrows)
-    k_new = int(row_counts.max()) if row_counts.size else 0
-    if k_new == 0:
-        return None  # no real entries (all sentinels somehow)
-
-    # Sort uniques by (row, col) so per-row slots are contiguous.
-    sort_order = np.lexsort((unique_cols_arr, unique_rows_arr))
-    row_starts = np.concatenate([[0], np.cumsum(row_counts)])
-    # For each unique u, its slot within its row = its sorted position
-    # minus the row's start offset.
-    sorted_position = np.argsort(sort_order, kind="stable")
-    slot_per_unique = (
-        sorted_position - row_starts[unique_rows_arr]
-    ).astype(np.int64)
-
-    # Build cols_new of shape (k_new, nrows) — each band b has the
-    # col at slot b of row r (or -1 sentinel where r has fewer slots).
-    cols_new = np.full((k_new, nrows), -1, dtype=np.int64)
-    cols_new[slot_per_unique, unique_rows_arr] = unique_cols_arr
-
-    # Source → target index mapping for segment_sum.
-    # Each (band b_old, row r) source has flat idx b_old*nrows + r.
-    # If sentinel: route to parking slot (k_new*nrows).
-    # If valid: target = slot * nrows + r, where slot comes from the
-    # unique-key inverse (shifted to account for the dropped parking
-    # bucket).
-    parking_target = k_new * nrows
-    if has_parking:
-        # inverse_flat in {0, 1, ..., num_real}; 0 = parking, shift by -1
-        real_inverse = inverse_flat - 1
-    else:
-        real_inverse = inverse_flat
-    target_flat = np.where(
-        valid_mask.reshape(-1),
-        slot_per_unique[np.clip(real_inverse, 0, num_real - 1)] * nrows
-            + rows_kn.reshape(-1),
-        parking_target,
-    )
-
-    # Concatenate source data: (k_total, nrows) layout to match cols_kn.
-    # `data_broadcast` is `(*batch, nrows, k)`; for unbatched, `(nrows, k)`.
-    # Transpose to `(k, nrows)` then concat along band axis.
-    if first.n_batch != 0:
-        # Batched dedup not implemented — only fire on unbatched.
-        return None
-    data_parts = [v.data_broadcast.T for v in vals]  # each (k_v, nrows)
-    flat_data = jnp.concatenate(data_parts, axis=0).reshape(-1)
-
-    seg_ids = jnp.asarray(target_flat)
-    aggregated = jax.ops.segment_sum(
-        flat_data, seg_ids, num_segments=k_new * nrows + 1)
-    # Drop parking, reshape to (k_new, nrows) → transpose to (nrows, k_new).
-    new_data = aggregated[:k_new * nrows].reshape(k_new, nrows).T
-
+    # Group-summed data and per-group cols (first-encountered band).
+    group_cols: list = [None] * new_k
+    group_data: list = [None] * new_k
+    data_full = be.data_broadcast  # `(*batch, nrows, k)`
+    for b in range(be.k):
+        g = int(band_to_group[b])
+        if g < 0:  # dropped (all-sentinel)
+            continue
+        slot = data_full[..., b:b + 1]
+        if group_cols[g] is None:
+            group_cols[g] = be.in_cols[b]
+            group_data[g] = slot
+        else:
+            group_data[g] = group_data[g] + slot
+    new_data = (jnp.concatenate(group_data, axis=-1)
+                if len(group_data) > 1 else group_data[0])
     return BEllpack(
-        first.start_row, first.end_row,
-        tuple(cols_new[b] for b in range(k_new)), new_data,
-        first.out_size, first.in_size,
-        batch_shape=first.batch_shape,
-        transposed=first.transposed,
+        be.start_row, be.end_row,
+        tuple(group_cols), new_data,
+        be.out_size, be.in_size,
+        batch_shape=be.batch_shape,
+        transposed=be.transposed,
     )
-
 
 def _pad_be_bands(p, k_target):
     """Right-pad an unbatched BEllpack to `k_target` bands with -1
@@ -638,8 +605,12 @@ def _add_be_overlap_merge(ep1, ep2, n):
     hi = min(ep1.end_row, ep2.end_row)
     if lo >= hi:
         return None  # no overlap
-    ov1 = _slice_be_rows(ep1, lo, hi)
-    ov2 = _slice_be_rows(ep2, lo, hi)
+    # Slice ep1, ep2 to overlap range and consolidate any bands that
+    # became cols-equal on the slice (e.g. two bands of the source BE
+    # whose cols-arrays only differ outside the overlap rows).
+    # Cheap full-col hash dedup — does NOT do per-row dedup.
+    ov1 = _dedup_be_cols_equal(_slice_be_rows(ep1, lo, hi))
+    ov2 = _dedup_be_cols_equal(_slice_be_rows(ep2, lo, hi))
     merged_ov = _add_rule([ov1, ov2], [True, True], n)
     # Bail only when the recursive add no longer produced a BE
     # (e.g. it densified internally to ndarray) — we can't disjoint-
@@ -656,19 +627,25 @@ def _add_be_overlap_merge(ep1, ep2, n):
     # than dense" case downstream, so no separate guard needed here.
     if not isinstance(merged_ov, BEllpack):
         return None
-    # `merged_ov.k` reflects the unique cols PER ROW in the overlap
-    # range. Head/tail pieces are sliced from `ep_i` whose bands have
-    # sentinels in some rows (so their `k` is `>= effective unique
-    # cols at any row`). When the sliced overlap rows happen to be
-    # the densely-populated ones, dedup may consolidate cleanly and
-    # `merged_ov.k >= max(ep1.k, ep2.k)`. When the overlap rows have
-    # many sentinels and dedup matches across operands, `merged_ov.k`
-    # can drop below either input's stored `k`. To keep
-    # `_be_row_disjoint_union`'s uniform-k requirement, pad merged_ov
-    # (and head/tail) up to `k_max = max(merged_ov.k, ep1.k, ep2.k)`.
-    k_max = max(merged_ov.k, ep1.k, ep2.k)
-    if merged_ov.k < k_max:
-        merged_ov = _pad_be_bands(merged_ov, k_max)
+    # Invariant: `merged_ov.k` should be `>= max(ep1.k, ep2.k)`.
+    # Bands of a single BE are pairwise distinct at the full row
+    # range (an upstream rule that emits a BE with internal cols-
+    # equal duplicates is buggy). After slicing, bands of `ov_i`
+    # inherit those distinct keys; cross-operand dedup only fires
+    # when ov1 and ov2 share a band, yielding `merged_ov.k =
+    # max(ov1.k, ov2.k) = max(ep1.k, ep2.k)`.
+    #
+    # When that invariant DOES break, `ep_i` has bands whose cols-
+    # arrays only differ in rows OUTSIDE the overlap range — a
+    # per-row col duplicate hidden under cross-row distinctness.
+    # The walker's BE+BE widen path doesn't eagerly dedup per-row
+    # (compile-cost gate, see comment in `_add_rule_canonical`).
+    # Bail to BCOO concat in this case rather than padding the
+    # row-disjoint-union with sentinels and propagating the
+    # invariant violation further into the walk.
+    if merged_ov.k < max(ep1.k, ep2.k):
+        return None
+    k_max = merged_ov.k
     pieces = []
     if ep1.start_row < lo:
         pieces.append(_pad_be_bands(
@@ -807,13 +784,6 @@ def _(a, b, n):
             # canonical path takes that branch — see HS38/EGGCRATE,
             # which have many duplicate cols across operands.)
             if K_total >= a.in_size:
-                def _col_key(c):
-                    if _is_static_col(c):
-                        cn = c if isinstance(c, np.ndarray) else np.asarray(c)
-                        return ("np", cn.shape, cn.tobytes())
-                    if isinstance(c, slice):
-                        return ("slc", c.start, c.stop, c.step)
-                    return ("id", id(c))
                 unique_keys = set()
                 for v in traced_be:
                     for c in v.in_cols:
@@ -1007,14 +977,19 @@ def _add_rule_canonical(invals, traced, n):
         if result is not None:
             return result
         # Different cols (or dedup found no reduction): widen bands.
-        # Try per-row static-cols dedup first — concatenating bands
-        # naively admits per-row col duplicates that break the
-        # `distinct cols per row` invariant downstream rules rely on.
-        # Falls back to the plain concat when cols aren't all static.
-        dedup_result = _be_widen_dedup_per_row(vals, first, n)
-        if dedup_result is not None:
-            return _densify_if_wider_than_dense(dedup_result, n)
-        # Plain concat (traced cols — can't dedup at trace time).
+        # Logical `data` is `(*batch, nrows, k)`; broadcast any
+        # compressed layouts before concatenating along the band axis.
+        # This admits per-row col duplicates (two bands from different
+        # operands may point to the same primal index at the same row);
+        # the docstring of `BEllpack` permits this — `todense`'s
+        # `at[...].add` sums conflicts. We don't dedup per-row here
+        # for compile-cost reasons. The downstream `_add_be_overlap_
+        # merge` calls `_dedup_be_cols_equal` after slicing so any
+        # full-col duplicates exposed by the slice (or all-sentinel
+        # bands from row-restricted operands) get consolidated, and
+        # bails to BCOO concat if the slice's cross-operand dedup
+        # would underflow `_pad_be_bands` (i.e. the BE has per-row
+        # duplicates the widen accepts and can't reconcile here).
         parts = [v.data_broadcast for v in vals]
         new_values = jnp.concatenate(parts, axis=band_axis) if len(parts) > 1 else parts[0]
         return _densify_if_wider_than_dense(BEllpack(
