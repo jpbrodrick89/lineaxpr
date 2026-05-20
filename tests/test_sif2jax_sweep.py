@@ -243,12 +243,55 @@ def test_sif2jax_correctness_and_nse(param):
         _, hvp = jax.linearize(jax.grad(f), y)
         hvp_v = hvp(v)
     else:
+        # Materialize call MUST mirror `lineaxpr.hessian`'s internal
+        # call (see `_transform.py::hessian`) — keep both kwargs in
+        # sync. Currently: `format='bcoo'`, `symmetric=True`. Anything
+        # `lineaxpr.hessian` does beyond this lives in the LSQ
+        # fast-path branch below.
         @jax.jit
         def _make_S_and_hvp_v(y, v):
             _, hvp = jax.linearize(jax.grad(f), y)
-            S = lineaxpr.materialize(hvp, y, format='bcoo')
+            S = lineaxpr.materialize(hvp, y, format='bcoo', symmetric=True)
             return S, hvp(v)
         S, hvp_v = _make_S_and_hvp_v(y, v)
+
+        # LSQ fast-path coverage under jit. `lineaxpr.hessian` /
+        # `bcoo_hessian` route sum-of-squares losses through a J^T J
+        # decomposition that bypasses the shared-linearize trace
+        # above — meaning the materialize path can't catch
+        # LSQ-only-under-jit bugs. Sniff the f-jaxpr; if it matches
+        # an LS pattern, additionally jit-compile `bcoo_hessian` and
+        # check it agrees. ~30 LSQ-pattern problems out of ~200, so
+        # the extra compile happens on a bounded subset.
+        from lineaxpr._rules.lsq_decompose import sniff_sumsq
+        if sniff_sumsq(jax.make_jaxpr(f)(y)) is not None:
+            S_lsq = jax.jit(lineaxpr.bcoo_hessian(f))(y)
+            S_lsq_d = S_lsq.todense() if hasattr(S_lsq, 'todense') else S_lsq
+            S_d = S.todense() if hasattr(S, 'todense') else S
+            scale = float(jnp.max(jnp.abs(S_d))) + 1e-30
+            lsq_err = float(jnp.max(jnp.abs(S_lsq_d - S_d))) / scale
+            # 1e-10 is generous — LSQ is `2J^T J + residual` (exactly
+            # symmetric by construction) and the walker path is
+            # `linearize(grad)` (asymmetric to ~ε); they agree to
+            # ~3e-15 relative on ARGTRIGLS, two orders of magnitude
+            # below this threshold. A real LSQ bug would show as
+            # complete divergence, not an epsilon increase.
+            assert lsq_err < 1e-10, (
+                f"{name}: bcoo_hessian (LSQ) vs materialize "
+                f"rel_err={lsq_err:.2e} > 1e-10"
+            )
+            # Also check S_lsq @ v matches hvp(v) — guards against the
+            # case where S_lsq and S agree but both are wrong (the
+            # shared-linearize hvp(v) is the true independent
+            # reference). REL_TOL is the same threshold used for the
+            # materialize-path matvec check below.
+            Sv_lsq = S_lsq @ v
+            mv_err = float(jnp.max(jnp.abs(Sv_lsq - hvp_v))) / (
+                float(jnp.max(jnp.abs(hvp_v))) + 1e-30)
+            assert mv_err < REL_TOL, (
+                f"{name}: bcoo_hessian (LSQ) Sv vs hvp(v) "
+                f"rel_err={mv_err:.2e} > {REL_TOL:.0e}"
+            )
 
     # Correctness via random-vector matvec (avoids O(n²) memory).
     # Compare S @ v against hvp(v) where hvp is jax's linearized gradient.

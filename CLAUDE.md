@@ -47,6 +47,30 @@ Everything else (Hessian correctness, sweep, hand-rolled problems)
 should go through the public API since that's how users exercise the
 library.
 
+### Slow sweep's manual `materialize` call — keep in sync with `hessian`
+
+`tests/test_sif2jax_sweep.py` is the one intentional exception. It
+builds the Hessian via `lineaxpr.materialize(hvp, y, format='bcoo',
+symmetric=True)` rather than `lineaxpr.bcoo_hessian(f)(y)` — the
+shared `jax.linearize(jax.grad(f), y)` between `S` and the `hvp(v)`
+reference saves ~40% of compile time on small problems (the slow
+sweep is ~200 problems with ECF=ON, so this is load-bearing).
+
+**Whenever `_transform.hessian` / `bcoo_hessian` is modified — including
+adding flags, sniffers, or wrappers — update the slow-sweep
+`materialize` call so it mirrors what the public API does.** Today
+that means `format='bcoo', symmetric=True`. The LSQ fast path is
+exercised separately via an extra `jit(bcoo_hessian(f))(y)` check
+gated on `sniff_sumsq(...) is not None`, so any optimisation that
+lives only in the LSQ branch doesn't need to be backported. Anything
+that lives in the non-LSQ branch (the `materialize(..., symmetric=True)`
+call inside `hessian`) DOES need to be backported.
+
+If you can't backport (e.g. a kwarg only makes sense on the public
+API), at minimum extend the LSQ-style "compare two paths" assertion
+to non-LSQ problems too, so divergence between `materialize` and the
+public API is caught.
+
 ## Non-goals
 
 - Coloring-based extraction (that's asdex's approach; we do per-linearization
