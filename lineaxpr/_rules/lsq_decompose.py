@@ -112,6 +112,124 @@ def extract_residual_jaxpr(closed_jaxpr, r_var) -> jcore.ClosedJaxpr:
     return jcore.ClosedJaxpr(new_jaxpr, closed_jaxpr.consts)
 
 
+def _resolve_static_cols(cols_tuple, m):
+    """Resolve a BE `in_cols` tuple to `list[np.ndarray]` of length-m
+    int64 arrays. Returns None if any entry is traced (jnp.ndarray) —
+    the slot planner can't handle dynamic-shape grouping."""
+    resolved: list = []
+    for c in cols_tuple:
+        if isinstance(c, slice):
+            resolved.append(
+                np.arange(c.start or 0, c.stop or m, c.step or 1,
+                          dtype=np.int64))
+        elif isinstance(c, np.ndarray):
+            resolved.append(c.astype(np.int64))
+        else:
+            return None
+    return resolved
+
+
+def _be_be_slot_plan(cols_i_list, cols_j_list, n_i, n_j, m):
+    """Plan an output BE_T's slot assignment for a product whose source
+    contributions are indexed by `(m_idx, b1, b2)` and land at output
+    cell `(out_j, out_i) = (cols_j_list[b2][m_idx], cols_i_list[b1][m_idx])`.
+
+    This is the structural core shared by `J^T @ J` (Gram) and any
+    future BE_F @ BE_T composition — `cols_i_list` and `cols_j_list`
+    are passed separately so they need not be the same tuple.
+
+    Args:
+      cols_i_list, cols_j_list: tuples of `slice | np.ndarray` (each
+        of length `m`) — sources of `out_i` and `out_j` respectively.
+        Already-resolved by `_resolve_static_cols`.
+      n_i: size of the inner (V-)axis of the output BE_T. Output BE
+        stores cols as values in `[0, n_i)`.
+      n_j: size of the leading (rows-after-T) axis of the output BE_T.
+      m: contraction axis size.
+
+    Returns `(k_gram, src_target, cols_be, parking)` or None if planning
+    declines (k_gram == 0 — no valid pairs — or k_gram >= n_j — BE
+    storage no better than dense).
+
+      k_gram:    number of output bands.
+      src_target: int64 array shape `(m, k_i, k_j)` mapping each source
+        to its flat output index in `[0, parking]`. Invalid sources
+        (sentinel cols) route to `parking = n_j * k_gram` so they can be
+        sliced off after segment_sum.
+      cols_be: int64 `(k_gram, n_j)` array; `cols_be[b][j]` is the
+        `i`-value stored at slot `b` of out-row `j` (-1 sentinel for
+        unfilled slots).
+      parking: `n_j * k_gram`, the flat-index of the parking bucket.
+    """
+    k_i = len(cols_i_list)
+    k_j = len(cols_j_list)
+
+    cols_i = np.stack(cols_i_list, axis=-1)                # (m, k_i)
+    cols_j = np.stack(cols_j_list, axis=-1)                # (m, k_j)
+
+    # Per-source (m_idx, b1, b2) → (out_i, out_j). Use C-order flat
+    # layout so callers' `outer.reshape(-1)` over `(m, k_i, k_j)`
+    # matches our `src_target.reshape(-1)`.
+    src_i = np.broadcast_to(cols_i[:, :, None],
+                            (m, k_i, k_j)).reshape(-1)
+    src_j = np.broadcast_to(cols_j[:, None, :],
+                            (m, k_i, k_j)).reshape(-1)
+    src_valid = (src_i >= 0) & (src_j >= 0)
+
+    # Sort by `(j, i)` to group sources by out-col `j`. Use a packed
+    # key for `np.unique`'s stable lex ordering.
+    pair_key = (src_j.astype(np.int64) * n_i
+                + src_i.astype(np.int64))
+    pair_key = np.where(src_valid, pair_key, -1)
+    unique_keys, inverse = np.unique(pair_key, return_inverse=True)
+    # Strip the -1 sentinel bucket if it exists (sources that were
+    # invalid get mapped to a parking slot at the end of `seg_ids`).
+    sentinel_present = unique_keys.size > 0 and unique_keys[0] == -1
+    if sentinel_present:
+        keep_keys = unique_keys[1:]
+        inverse = inverse - 1                              # invalid → -1 → parking
+    else:
+        keep_keys = unique_keys
+    num_unique = keep_keys.size
+    if num_unique == 0:
+        return None
+
+    unique_j = (keep_keys // n_i).astype(np.int64)
+    unique_i = (keep_keys % n_i).astype(np.int64)
+
+    # Δ-based slot assignment: assign output bands by `Δ = i - j` rather
+    # than by per-j ordinal of i. For shift / strided / block-strided /
+    # cyclic-shift cols patterns this produces output bands whose cols
+    # arrays are clean arithmetic progressions of `arange(n_j)`. In
+    # particular the Δ=0 band's cols are exactly `arange(n_j)` at every
+    # j where Δ=0 has a valid source — `tobytes`-equal to H_res's
+    # diagonal band, so the downstream `_add_be_dedup(BE_gn, BE_res)`
+    # matches them via the column-key hash instead of appending a
+    # redundant n-entry band. Per-j ordinal assignment scattered the
+    # diagonal across slot positions and broke that match (BROYDN3DLS
+    # @ n=5000: 29994 → 24994 structural minimum).
+    delta = (unique_i - unique_j).astype(np.int64)
+    unique_deltas, delta_inverse = np.unique(delta, return_inverse=True)
+    unique_slot = delta_inverse.astype(np.int64)
+    k_gram = int(unique_deltas.size)
+    if k_gram == 0 or k_gram >= n_j:
+        # k_gram >= n_j means BE storage is no smaller than dense.
+        return None
+
+    cols_be = np.full((k_gram, n_j), -1, dtype=np.int64)
+    cols_be[unique_slot, unique_j] = unique_i
+
+    parking = n_j * k_gram
+    target_for_unique = (unique_j * k_gram + unique_slot)  # (num_unique,)
+    src_target = np.where(
+        inverse >= 0,
+        target_for_unique[np.clip(inverse, 0, num_unique - 1)],
+        parking,
+    ).reshape(m, k_i, k_j)
+
+    return k_gram, src_target, cols_be, parking
+
+
 def _gram_bellpack_from_walker_linop(linop, n: int):
     """Compute `J^T @ J` as a T=True BEllpack when the walker's raw
     LinOp has exploitable band structure. Returns None for layouts
@@ -144,6 +262,11 @@ def _gram_bellpack_from_walker_linop(linop, n: int):
       `lin_in_r` for typical sum-of-squares problems), so the
       downstream `_add_rule` dispatches BE+BE structurally without
       a flag-promote densification.
+
+    Structural plumbing (static-cols resolution, pair grouping, slot
+    assignment, parking-slot trick) lives in `_be_be_slot_plan`; this
+    function is the Gram-specific wrapper that supplies the same cols
+    list twice and the outer-product runtime kernel.
     """
     from .._linops import BEllpack
     if not (isinstance(linop, BEllpack)
@@ -160,84 +283,19 @@ def _gram_bellpack_from_walker_linop(linop, n: int):
     if k * k * m > n * n:
         return None
 
-    # Require all-static cols. Traced cols would need dynamic-shape
-    # grouping; out of scope for this cycle.
-    resolved: list = []
-    for c in linop.in_cols:
-        if isinstance(c, slice):
-            resolved.append(
-                np.arange(c.start or 0, c.stop or m, c.step or 1,
-                          dtype=np.int64))
-        elif isinstance(c, np.ndarray):
-            resolved.append(c.astype(np.int64))
-        else:
-            return None
-
-    cols_mk = np.stack(resolved, axis=-1)                  # (m, k)
-    src_i = np.broadcast_to(cols_mk[:, :, None],
-                            (m, k, k)).reshape(-1)         # cols[b1][m]
-    src_j = np.broadcast_to(cols_mk[:, None, :],
-                            (m, k, k)).reshape(-1)         # cols[b2][m]
-    src_valid = (src_i >= 0) & (src_j >= 0)
-
-    # Sort by `(j, i)` to group sources by out-col `j`. Use a packed
-    # key for `np.unique`'s stable lex ordering.
-    pair_key = (src_j.astype(np.int64) * n
-                + src_i.astype(np.int64))
-    pair_key = np.where(src_valid, pair_key, -1)
-    unique_keys, inverse = np.unique(pair_key, return_inverse=True)
-    # Strip the -1 sentinel bucket if it exists (sources that were
-    # invalid get mapped to a parking slot at the end of `seg_ids`).
-    sentinel_present = unique_keys.size > 0 and unique_keys[0] == -1
-    if sentinel_present:
-        keep_keys = unique_keys[1:]
-        inverse = inverse - 1  # invalid sources land at -1 → parking
-    else:
-        keep_keys = unique_keys
-    num_unique = keep_keys.size
-    if num_unique == 0:
-        return None
-    # Unique (j, i) decomposed.
-    unique_j = (keep_keys // n).astype(np.int64)
-    unique_i = (keep_keys % n).astype(np.int64)
-
-    # k_gram = max unique-i count over all j's.
-    j_counts = np.bincount(unique_j, minlength=n)
-    k_gram = int(j_counts.max()) if j_counts.size else 0
-    if k_gram == 0 or k_gram >= n:
-        # k_gram == n means BE = dense storage; let dense matmul handle.
+    resolved = _resolve_static_cols(linop.in_cols, m)
+    if resolved is None:
         return None
 
-    # Assign each unique pair to a slot in its j-column. Since
-    # `np.unique` returns globally sorted keys and we sorted by
-    # `j*n+i`, pairs with the same j are contiguous and already
-    # i-sorted. `slot = ordinal_within_j_group`.
-    j_starts = np.concatenate([[0], np.cumsum(j_counts)])  # (n+1,)
-    unique_slot = (np.arange(num_unique).astype(np.int64)
-                   - j_starts[unique_j])                   # (num_unique,)
-
-    # Build the BE's `in_cols`: for each band b, a length-n array
-    # giving the V-index (= i) at out-col j for slot b. -1 sentinels
-    # for j's that don't fill all k_gram slots.
-    cols_be = np.full((k_gram, n), -1, dtype=np.int64)
-    cols_be[unique_slot, unique_j] = unique_i
-
-    # Build the source → output-slot mapping. `inverse` maps each
-    # valid source to a unique-pair index in [0, num_unique); invalid
-    # sources land at -1 (we route to a parking segment at the end).
-    parking = n * k_gram
-    # output_flat_idx for valid sources, parking for invalid.
-    target_for_unique = (unique_j * k_gram + unique_slot)  # (num_unique,)
-    src_target = np.where(
-        inverse >= 0,
-        target_for_unique[np.clip(inverse, 0, num_unique - 1)],
-        parking,
-    )
+    plan = _be_be_slot_plan(resolved, resolved, n_i=n, n_j=n, m=m)
+    if plan is None:
+        return None
+    k_gram, src_target, cols_be, parking = plan
 
     # Runtime: scatter the outer-product values into the (n*k_gram + 1)
     # buckets, then slice off the parking bucket.
     outer = linop.data[:, :, None] * linop.data[:, None, :]  # (m, k, k)
-    seg_ids = jnp.asarray(src_target)
+    seg_ids = jnp.asarray(src_target.reshape(-1))
     flat_vals = outer.reshape(-1)
     aggregated = jax.ops.segment_sum(
         flat_vals, seg_ids, num_segments=parking + 1)
