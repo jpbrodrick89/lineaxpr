@@ -627,25 +627,17 @@ def _add_be_overlap_merge(ep1, ep2, n):
     # than dense" case downstream, so no separate guard needed here.
     if not isinstance(merged_ov, BEllpack):
         return None
-    # Invariant: `merged_ov.k` should be `>= max(ep1.k, ep2.k)`.
-    # Bands of a single BE are pairwise distinct at the full row
-    # range (an upstream rule that emits a BE with internal cols-
-    # equal duplicates is buggy). After slicing, bands of `ov_i`
-    # inherit those distinct keys; cross-operand dedup only fires
-    # when ov1 and ov2 share a band, yielding `merged_ov.k =
-    # max(ov1.k, ov2.k) = max(ep1.k, ep2.k)`.
-    #
-    # When that invariant DOES break, `ep_i` has bands whose cols-
-    # arrays only differ in rows OUTSIDE the overlap range — a
-    # per-row col duplicate hidden under cross-row distinctness.
-    # The walker's BE+BE widen path doesn't eagerly dedup per-row
-    # (compile-cost gate, see comment in `_add_rule_canonical`).
-    # Bail to BCOO concat in this case rather than padding the
-    # row-disjoint-union with sentinels and propagating the
-    # invariant violation further into the walk.
-    if merged_ov.k < max(ep1.k, ep2.k):
-        return None
-    k_max = merged_ov.k
+    # `merged_ov.k` can drop below `max(ep1.k, ep2.k)` when `_add_be_
+    # dedup` groups bands WITHIN one of `ov1` / `ov2` whose full
+    # col-arrays collapsed to equal keys on the slice — bands that
+    # were distinct at the full row range, indistinguishable at the
+    # overlap range. Head/tail pieces still carry the full `ep_i.k`
+    # bands (their slice may not expose the same equality), so the
+    # row-disjoint-union requires padding everything up to
+    # `max(merged_ov.k, ep1.k, ep2.k)` with `-1` sentinel cols.
+    k_max = max(merged_ov.k, ep1.k, ep2.k)
+    if merged_ov.k < k_max:
+        merged_ov = _pad_be_bands(merged_ov, k_max)
     pieces = []
     if ep1.start_row < lo:
         pieces.append(_pad_be_bands(

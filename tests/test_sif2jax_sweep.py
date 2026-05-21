@@ -84,10 +84,9 @@ KNOWN_UNIMPLEMENTED: dict[str, str] = {
     **{f"PALMER{k}{v}": "scan primitive (from polyval) unimplemented"
        for k in "12345678" for v in ("A", "B", "C", "D", "E")},
     # SBRYBND reaches an `add_any(BE_T, BE_F)` mixed-transposed-flag
-    # operands case in `promote_formats` — a latent walker bug
-    # exposed by the cols-equal-at-slice dedup keeping BEs alive
-    # longer. The upstream rule dropping `transposed` (or putting V
-    # at the wrong axis) is a separate investigation cycle.
+    # operands case in `promote_formats` — a latent upstream rule
+    # dropping `transposed` (or putting V at the wrong axis).
+    # Separate investigation cycle.
     "SBRYBND": "BE_T + BE_F mixed-flag add (latent walker bug)",
 }
 

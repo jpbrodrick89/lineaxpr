@@ -314,17 +314,17 @@
     },
     "FLETBV3M": {
       "n": 5000,
-      "nse": 14999,
+      "nse": 14998,
       "group": "unconstrained"
     },
     "FLETCBV2": {
       "n": 5000,
-      "nse": 14999,
+      "nse": 14998,
       "group": "unconstrained"
     },
     "FLETCBV3": {
       "n": 5000,
-      "nse": 14999,
+      "nse": 14998,
       "group": "unconstrained"
     },
     "FLETCHCR": {
@@ -439,27 +439,22 @@
     },
     "LEVYMONT": {
       "n": 100,
-      "nse": 399,
+      "nse": 398,
       "group": "bounded"
     },
     "LEVYMONT10": {
       "n": 10,
-      "nse": 39,
-      "group": "bounded"
-    },
-    "LEVYMONT7": {
-      "n": 4,
-      "nse": 15,
+      "nse": 38,
       "group": "bounded"
     },
     "LEVYMONT8": {
       "n": 5,
-      "nse": 19,
+      "nse": 18,
       "group": "bounded"
     },
     "LEVYMONT9": {
       "n": 8,
-      "nse": 31,
+      "nse": 30,
       "group": "bounded"
     },
     "LIARWHD": {

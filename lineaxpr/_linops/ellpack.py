@@ -1360,10 +1360,19 @@ def _(op, *, n, **params):
     )
 
     # Unit-stride 1D primal slice on unbatched BEllpack.
+    # Slicing along the primal axis can newly expose full-col
+    # duplicate bands (two bands whose col-arrays differed only in
+    # the sliced-out rows) and/or all-sentinel bands (a band whose
+    # nonzero entries were entirely in the sliced-out rows). The
+    # downstream `_add_be_dedup` would catch the first case only as
+    # an accidental within-operand grouping (breaking the BE-validity
+    # invariant), so consolidate here at source.
     if (len(starts) == 2 and in_axis_noop
             and strides[primal_axis] == 1 and op.n_batch == 0):
         s, e = starts[primal_axis], limits[primal_axis]
-        return op.pad_rows(-s, -(op.out_size - e))
+        sliced = op.pad_rows(-s, -(op.out_size - e))
+        from .._rules.add import _dedup_be_cols_equal  # avoid cycle
+        return _dedup_be_cols_equal(sliced)
 
     # N-D unit-stride slice on batched BEllpack. For T=False the
     # layout is `(*batch, out, in)` (batch at front, out at -2, in at
