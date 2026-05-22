@@ -29,7 +29,7 @@
     },
     "BROYDN3DLS": {
       "n": 5000,
-      "nse": 24994,
+      "nse": 34986,
       "group": "unconstrained"
     },
     "BROYDN7D": {
@@ -119,7 +119,7 @@
     },
     "CYCLIC3LS": {
       "n": 502,
-      "nse": 3010,
+      "nse": 4508,
       "group": "unconstrained"
     },
     "DENSCHNE": {
@@ -474,7 +474,7 @@
     },
     "LUKSAN13LS": {
       "n": 98,
-      "nse": 743,
+      "nse": 484,
       "group": "unconstrained"
     },
     "LUKSAN14LS": {
@@ -484,17 +484,17 @@
     },
     "LUKSAN15LS": {
       "n": 100,
-      "nse": 1090,
+      "nse": 692,
       "group": "unconstrained"
     },
     "LUKSAN16LS": {
       "n": 100,
-      "nse": 796,
+      "nse": 592,
       "group": "unconstrained"
     },
     "LUKSAN17LS": {
       "n": 100,
-      "nse": 692,
+      "nse": 592,
       "group": "unconstrained"
     },
     "LUKSAN21LS": {

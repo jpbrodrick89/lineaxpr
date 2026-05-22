@@ -604,6 +604,16 @@ def lsq_hessian_path(f, y, *, format: str = "dense"):
         # BCOO J — no structural Gram path; pre-LSQ wins.
         return None
 
+    if isinstance(J_linop, BEllpack):
+        # Empirical gate: when the walker exposes J as a BE, pre-LSQ is
+        # uniformly faster than LSQ-decompose-plus-recombine. Measured
+        # across all 8 J=BE LSQ-firing problems (BROYDN3DLS, CYCLIC3LS,
+        # LUKSAN13-17/21LS): LSQ-on runtime is 0.38–0.96x of pre-LSQ.
+        # nse is equal or better with pre-LSQ on 6 of 8; the remaining
+        # 2 (BROYDN3DLS, CYCLIC3LS) gain nse from LSQ but at runtime
+        # cost — the runtime improvement is prioritised.
+        return None
+
     H_gn_be = _gram_bellpack_from_walker_linop(J_linop, n)
     if H_gn_be is None and isinstance(J_linop, LinOpProtocol):
         # BE Gram declined (k_gram >= n: dense Hessian rows from a
