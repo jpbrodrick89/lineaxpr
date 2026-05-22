@@ -1422,7 +1422,7 @@ def _(op, *, n, **params):
     return lax.slice(op.todense(), **params)
 
 
-@pad_op.register(BEllpack)
+@pad_op.register(BEllpack)  # pyrefly: ignore [bad-argument-type]
 def _(op, *, n, padding_value, **params):
     config = tuple(params["padding_config"])
     # V (in_size) sits at axis -1 for transposed=False, axis 0 for
@@ -1487,31 +1487,62 @@ def _(op, *, n, padding_value, **params):
         )
         return padded_batch.pad_rows(out_before, out_after)
 
-    # Interior padding — promote to BCOO then shift along the primal
-    # (out_size) axis. For T=False the primal is axis 0 (start of
-    # `(out, in)`); for T=True it's axis 1 (end of `(in, out)`).
-    if len(config) == 2 and in_axis_noop:
+    # Interior padding — interleave `interior` sentinel rows between
+    # each pair of data rows; `before` / `after` stay implicit-zero
+    # outside [start_row, end_row). Preserves BE structure end-to-end so
+    # downstream `_add_be_dedup` can keep merging; the old path
+    # densified to BCOO here and caused +26–165% nse inflation on
+    # LUKSAN12-17LS et al (stride>1 residual indexing).
+    #
+    # Sentinel data must be zero; that's the invariant the BE-merge
+    # rules rely on. `lax.pad` with a zero padding value gives us that
+    # for free on the data tensor; in_cols sentinels are filled with -1.
+    if len(config) == 2 and in_axis_noop and op.n_batch == 0:
         before, after, interior = config[primal_axis]
         before, after, interior = int(before), int(after), int(interior)
-        if interior > 0 and op.n_batch == 0:
-            bcoo_op = op.to_bcoo() if hasattr(op, 'to_bcoo') else op
+        if interior > 0:
+            old_nrows = op.nrows
+            if old_nrows == 0:
+                return op.pad_rows(before, after)
             step = interior + 1
-            # `bcoo_op.shape` reflects the LOGICAL view; the primal
-            # axis index in the BCOO matches the BE's frame.
-            primal_in_bcoo = primal_axis
-            old_size = bcoo_op.shape[primal_in_bcoo]
-            out_size = old_size + before + after + interior * max(old_size - 1, 0)
-            new_primal_idx = bcoo_op.indices[:, primal_in_bcoo] * step + before
-            new_indices_cols = [
-                new_primal_idx if j == primal_in_bcoo
-                else bcoo_op.indices[:, j]
-                for j in range(2)
-            ]
-            new_indices = jnp.stack(new_indices_cols, axis=1)
-            new_shape = list(bcoo_op.shape)
-            new_shape[primal_in_bcoo] = out_size
-            return sparse.BCOO(
-                (bcoo_op.data, new_indices), shape=tuple(new_shape),
+            new_nrows = step * old_nrows - interior
+            # Row-uniform layouts (scalar / rows_equal) carry one value
+            # broadcast across rows; that invariant breaks when new
+            # sentinel rows must carry zero. Promote to full first.
+            kind = op._data_layout_kind()
+            if kind in ("scalar", "rows_equal"):
+                base_data = jnp.broadcast_to(op.data, (old_nrows, op.k))
+            else:
+                base_data = op.data
+            data_pad_cfg = ((0, 0, interior),) + ((0, 0, 0),) * (base_data.ndim - 1)
+            new_data = lax.pad(
+                base_data, jnp.zeros((), op.dtype), data_pad_cfg)
+            new_in_cols: list[ColArr] = []
+            for c in op.in_cols:
+                if isinstance(c, np.ndarray):
+                    new_c = np.full(new_nrows, -1, dtype=c.dtype)
+                    new_c[0::step] = c
+                    new_in_cols.append(new_c)
+                elif isinstance(c, slice):
+                    resolved = np.arange(
+                        c.start or 0, c.stop or old_nrows, c.step or 1,
+                        dtype=np.int64)
+                    new_c = np.full(new_nrows, -1, dtype=np.int64)
+                    new_c[0::step] = resolved
+                    new_in_cols.append(new_c)
+                else:
+                    new_in_cols.append(
+                        lax.pad(c, jnp.asarray(-1, dtype=c.dtype),
+                                ((0, 0, interior),)))
+            new_start = before + op.start_row * step
+            new_out_size = (op.out_size + before + after
+                            + interior * max(op.out_size - 1, 0))
+            return BEllpack(
+                new_start, new_start + new_nrows,
+                tuple(new_in_cols), new_data,
+                new_out_size, op.in_size,
+                batch_shape=(),
+                transposed=op.transposed,
             )
 
     # Dense fallback.

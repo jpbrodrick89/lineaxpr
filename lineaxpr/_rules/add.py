@@ -297,25 +297,51 @@ def _add_be_dedup(vals, first, n):
 
     K_total = sum(v.k for v in vals)
 
-    group_cols: list = []
-    key_to_group: dict = {}
-    inverse = np.empty(K_total, dtype=np.intp)
-    band_idx = 0
-    for v in vals:
-        for b in range(v.k):
-            c = v.in_cols[b]
-            k_ = _col_key(c)
-            g = key_to_group.get(k_)
-            if g is None:
-                g = len(group_cols)
-                key_to_group[k_] = g
-                group_cols.append(c)
-            inverse[band_idx] = g
-            band_idx += 1
+    # Sentinel-tolerant grouping: bands merge when their cols agree at
+    # every position OR at least one is `-1` there. Merged cols carries
+    # the union of non-sentinel values. Data sum is correct under the
+    # sentinel-data-zero invariant (sentinel positions hold 0, so the
+    # contribution from a sentinel band is the partner's value).
+    nrows = first.nrows
+    all_bands = [c for v in vals for c in v.in_cols]
+    group_cols, inverse = _sentinel_merge_groups(all_bands, nrows)
 
     new_k = len(group_cols)
     if new_k >= K_total:
         return None  # no dedup possible
+
+    # Invariant: each operand's bands are pairwise non-mergeable. With
+    # disjoint-merge enabled, the only way two bands of the same operand
+    # end up in one group is via a bridge band from another operand
+    # that overlap-merges with both — which means the producer of that
+    # operand left structurally-mergeable bands that should have been
+    # consolidated upstream (via `_dedup_be_cols_equal` or the
+    # producing rule's own merge pass).
+    # Invariant: each operand's bands are pairwise non-mergeable
+    # (sentinel-tolerant). If two of an operand's bands collapse into
+    # one group here, the producer didn't call `_dedup_be_cols_equal`
+    # before handing the BE to add. The vectorised path below assumes
+    # this 1:1 band-per-group-per-operand mapping.
+    band_offset = 0
+    for vi, v in enumerate(vals):
+        within = inverse[band_offset:band_offset + v.k]
+        if len(set(within.tolist())) != v.k:
+            cols_dump = []
+            for c in v.in_cols:
+                if isinstance(c, np.ndarray):
+                    cols_dump.append(c.tolist())
+                elif isinstance(c, slice):
+                    cols_dump.append(f"slice({c.start},{c.stop},{c.step})")
+                else:
+                    cols_dump.append(f"traced({getattr(c, 'shape', '?')})")
+            raise AssertionError(
+                f"_add_be_dedup: operand[{vi}] has internally-mergeable "
+                f"bands. BE shape={v.shape}, k={v.k}, T={v.transposed}, "
+                f"nrows={v.nrows}.\n"
+                f"  inverse(within)={within.tolist()}\n"
+                + "\n".join(f"  [{b}] = {cols_dump[b]}" for b in range(v.k))
+            )
+        band_offset += v.k
 
     if len(vals) == 2 and K_total >= BELLPACK_DEDUP_VECTORISED_MIN:
         # Two-gather reorder: gather each operand in [dups | uniq] band
@@ -436,6 +462,122 @@ def _col_key(c):
     return ("id", id(c))
 
 
+def _resolve_cols_for_merge(c, nrows):
+    """Resolve a BE in_cols entry to an int64 np array of length nrows.
+    Returns None if traced (can't sentinel-merge)."""
+    if isinstance(c, np.ndarray):
+        return c.astype(np.int64)
+    if isinstance(c, slice):
+        return np.arange(c.start or 0, c.stop or nrows, c.step or 1,
+                         dtype=np.int64)
+    return None
+
+
+def _sentinel_merge_groups(band_cols, nrows):
+    """Greedy sentinel-tolerant grouping. Two bands are mergeable when
+    at every position either they agree or at least one is `-1`.
+    Merged cols = union of non-sentinel values; merged data = sum
+    (relies on the sentinel-data-zero invariant).
+
+    Returns (group_cols, inverse): `group_cols[g]` is the merged cols
+    array (or original traced col) representing group `g`; `inverse[i]`
+    is the group index that band `i` was placed in.
+
+    Traced cols (jnp.ndarray) can't be compared at trace time; each
+    traced col gets a fresh group, falling back to the old exact-`is`
+    semantics (won't false-merge, won't over-merge).
+
+    Complexity O(K² · nrows) at trace time. K = number of bands; for
+    LSQ-class workloads K is small (≤30) and nrows is moderate, so
+    this is well under a millisecond.
+    """
+    group_cols: list = []
+    group_resolved: list = []   # np.int64 arrays (or None for traced groups)
+    inverse = np.empty(len(band_cols), dtype=np.intp)
+    for i, c in enumerate(band_cols):
+        ci = _resolve_cols_for_merge(c, nrows)
+        if ci is None:
+            # Traced col — match by Python identity only (old _col_key id semantics).
+            placed_g = None
+            for g, gc in enumerate(group_cols):
+                if gc is c:
+                    placed_g = g
+                    break
+            if placed_g is None:
+                placed_g = len(group_cols)
+                group_cols.append(c)
+                group_resolved.append(None)
+            inverse[i] = placed_g
+            continue
+        # Static col — try to place in an existing static group.
+        # Mergeable iff no conflicting position (every position either
+        # agrees on a value or at least one is sentinel). Covers both
+        # overlap-with-agreement and fully-disjoint cases. Relies on
+        # the sentinel-data-zero invariant (producers always zero data
+        # at sentinel positions).
+        placed_g = None
+        for g, gc_res in enumerate(group_resolved):
+            if gc_res is None or gc_res.shape != ci.shape:
+                continue
+            both_nz = (ci >= 0) & (gc_res >= 0)
+            if not (both_nz & (ci != gc_res)).any():
+                merged = np.where(ci >= 0, ci, gc_res)
+                group_resolved[g] = merged
+                group_cols[g] = merged
+                placed_g = g
+                break
+        if placed_g is None:
+            placed_g = len(group_cols)
+            group_cols.append(ci)
+            group_resolved.append(ci)
+        inverse[i] = placed_g
+
+    # Consolidation pass: greedy placement may leave two groups that
+    # only became mergeable after later bands filled in their
+    # sentinels. Iterate pairwise merges until stable so the output's
+    # groups are pairwise non-mergeable (the invariant downstream
+    # `_add_be_dedup` calls rely on).
+    changed = True
+    while changed:
+        changed = False
+        for g1 in range(len(group_resolved)):
+            if group_resolved[g1] is None:
+                continue
+            for g2 in range(g1 + 1, len(group_resolved)):
+                if group_resolved[g2] is None:
+                    continue
+                a, b = group_resolved[g1], group_resolved[g2]
+                if a.shape != b.shape:
+                    continue
+                both_nz = (a >= 0) & (b >= 0)
+                if not (both_nz & (a != b)).any():
+                    merged = np.where(a >= 0, a, b)
+                    group_resolved[g1] = merged
+                    group_cols[g1] = merged
+                    group_resolved[g2] = None
+                    group_cols[g2] = None
+                    inverse[inverse == g2] = g1
+                    changed = True
+                    break
+            if changed:
+                break
+
+    # Compact groups by removing None entries; remap inverse.
+    if any(gc is None for gc in group_cols):
+        old_to_new: dict = {}
+        new_group_cols: list = []
+        for old_g, gc in enumerate(group_cols):
+            if gc is None:
+                continue
+            old_to_new[old_g] = len(new_group_cols)
+            new_group_cols.append(gc)
+        inverse = np.array(
+            [old_to_new[int(g)] for g in inverse], dtype=np.intp)
+        group_cols = new_group_cols
+
+    return group_cols, inverse
+
+
 def _dedup_be_cols_equal(be):
     """Consolidate bands of `be` whose full col-arrays are identical
     AND drop any band whose cols are entirely sentinel (`-1`).
@@ -481,20 +623,16 @@ def _dedup_be_cols_equal(be):
             transposed=be.transposed,
         )
 
-    # Group kept bands by `_col_key`. Dropped bands skip the group
-    # accounting entirely.
-    groups: dict = {}
+    # Sentinel-tolerant grouping over kept bands. Dropped (all-sentinel)
+    # bands skip the group accounting entirely.
+    kept_bands = [c for b, c in enumerate(be.in_cols) if keep_mask[b]]
+    kept_indices = [b for b in range(be.k) if keep_mask[b]]
+    group_cols_list, kept_inverse = _sentinel_merge_groups(
+        kept_bands, be.nrows)
     band_to_group = np.full(be.k, -1, dtype=np.intp)
-    for b, c in enumerate(be.in_cols):
-        if not keep_mask[b]:
-            continue
-        key = _col_key(c)
-        g = groups.get(key)
-        if g is None:
-            g = len(groups)
-            groups[key] = g
-        band_to_group[b] = g
-    new_k = len(groups)
+    for kept_pos, b in enumerate(kept_indices):
+        band_to_group[b] = kept_inverse[kept_pos]
+    new_k = len(group_cols_list)
     if new_k == be.k:
         return be  # no dedup AND no sentinel drops — bands distinct
     if new_k == 0:
@@ -509,8 +647,9 @@ def _dedup_be_cols_equal(be):
             transposed=be.transposed,
         )
 
-    # Group-summed data and per-group cols (first-encountered band).
-    group_cols: list = [None] * new_k
+    # Group-summed data; cols are the merged (union-of-non-sentinel)
+    # arrays from `_sentinel_merge_groups`.
+    group_cols = group_cols_list
     group_data: list = [None] * new_k
     data_full = be.data_broadcast  # `(*batch, nrows, k)`
     for b in range(be.k):
@@ -518,8 +657,7 @@ def _dedup_be_cols_equal(be):
         if g < 0:  # dropped (all-sentinel)
             continue
         slot = data_full[..., b:b + 1]
-        if group_cols[g] is None:
-            group_cols[g] = be.in_cols[b]
+        if group_data[g] is None:
             group_data[g] = slot
         else:
             group_data[g] = group_data[g] + slot

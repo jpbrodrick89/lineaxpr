@@ -9,7 +9,7 @@
     },
     "BDEXP": {
       "n": 5000,
-      "nse": 34988,
+      "nse": 29992,
       "group": "bounded"
     },
     "BDQRTIC": {
@@ -34,12 +34,12 @@
     },
     "BROYDN7D": {
       "n": 5000,
-      "nse": 44992,
+      "nse": 34996,
       "group": "unconstrained"
     },
     "CHAINWOO": {
       "n": 4000,
-      "nse": 19990,
+      "nse": 11998,
       "group": "unconstrained"
     },
     "CHNROSNB": {
@@ -114,12 +114,12 @@
     },
     "CRAGGLVY": {
       "n": 5000,
-      "nse": 24990,
+      "nse": 14998,
       "group": "unconstrained"
     },
     "CYCLIC3LS": {
       "n": 502,
-      "nse": 4008,
+      "nse": 3010,
       "group": "unconstrained"
     },
     "DENSCHNE": {
@@ -264,12 +264,12 @@
     },
     "DRCAV1LQ": {
       "n": 4489,
-      "nse": 713349,
+      "nse": 709128,
       "group": "unconstrained"
     },
     "DRCAV2LQ": {
       "n": 4489,
-      "nse": 713349,
+      "nse": 709128,
       "group": "unconstrained"
     },
     "EDENSCH": {
@@ -469,32 +469,32 @@
     },
     "LUKSAN12LS": {
       "n": 98,
-      "nse": 608,
+      "nse": 484,
       "group": "unconstrained"
     },
     "LUKSAN13LS": {
       "n": 98,
-      "nse": 608,
+      "nse": 743,
       "group": "unconstrained"
     },
     "LUKSAN14LS": {
       "n": 98,
-      "nse": 544,
+      "nse": 420,
       "group": "unconstrained"
     },
     "LUKSAN15LS": {
       "n": 100,
-      "nse": 1080,
+      "nse": 1185,
       "group": "unconstrained"
     },
     "LUKSAN16LS": {
       "n": 100,
-      "nse": 1568,
+      "nse": 1184,
       "group": "unconstrained"
     },
     "LUKSAN17LS": {
       "n": 100,
-      "nse": 980,
+      "nse": 592,
       "group": "unconstrained"
     },
     "LUKSAN21LS": {
@@ -589,7 +589,7 @@
     },
     "TOINTGSS": {
       "n": 5000,
-      "nse": 34988,
+      "nse": 29992,
       "group": "unconstrained"
     },
     "TORSION1": {

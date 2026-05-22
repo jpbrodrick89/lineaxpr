@@ -301,14 +301,15 @@ def _gram_bellpack_from_walker_linop(linop, n: int):
         flat_vals, seg_ids, num_segments=parking + 1)
     data_be = aggregated[:parking].reshape(n, k_gram)
 
-    return BEllpack(
+    from .add import _dedup_be_cols_equal
+    return _dedup_be_cols_equal(BEllpack(
         start_row=0, end_row=n,
         in_cols=tuple(cols_be[b] for b in range(k_gram)),
         data=data_be,
         out_size=n, in_size=n,
         batch_shape=(),
         transposed=True,
-    )
+    ))
 
 
 def _gram_bcoo_from_walker_linop(linop, n: int):

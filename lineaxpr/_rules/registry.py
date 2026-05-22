@@ -240,7 +240,22 @@ materialize_rules[lax.squeeze_p] = _make_unary_rule(squeeze_op)
 materialize_rules[lax.rev_p] = _make_unary_rule(rev_op)
 materialize_rules[lax.reshape_p] = _make_unary_rule(reshape_op)
 materialize_rules[lax.broadcast_in_dim_p] = _make_unary_rule(broadcast_in_dim_op)
-materialize_rules[lax.reduce_sum_p] = _make_unary_rule(reduce_sum_op)
+def _reduce_sum_rule_with_dedup(invals, traced, n, **params):
+    """`reduce_sum` on BE can emit BEs with internally-mergeable bands
+    (including all-sentinel bands) because the rule allocates slots
+    based on an upper-bound count of contributing positions, some of
+    which may collapse at trace time. Run `_dedup_be_cols_equal` on
+    the output to keep the invariant `_add_be_dedup` expects.
+    """
+    base_rule = _make_unary_rule(reduce_sum_op)
+    out = base_rule(invals, traced, n, **params)
+    if isinstance(out, BEllpack):
+        from .add import _dedup_be_cols_equal
+        out = _dedup_be_cols_equal(out)
+    return out
+
+
+materialize_rules[lax.reduce_sum_p] = _reduce_sum_rule_with_dedup
 materialize_rules[lax.concatenate_p] = _concatenate_rule
 materialize_rules[lax.split_p] = _make_unary_rule(split_op)
 
