@@ -299,9 +299,12 @@ def _gram_bellpack_from_walker_linop(linop, n: int):
     # come from when J's residuals are block-strided / shift-pattern —
     # downstream `_add_be_dedup(BE_gn, BE_res)` then matches without
     # band-widening.
+    # `_gram_per_pair` runs sentinel-tolerant grouping inside and emits
+    # a pre-deduped BE — no need for a downstream `_dedup_be_cols_equal`
+    # pass on its output.
     out = _gram_per_pair(linop, resolved, n)
     if out is not None:
-        return _dedup_be_cols_equal(out)
+        return out
 
     # Fallback: Δ-based slot assignment via `_be_be_slot_plan` when
     # per-pair has within-pair col collisions (a `(b1, b2)` pair where
@@ -334,96 +337,111 @@ def _gram_bellpack_from_walker_linop(linop, n: int):
 
 
 def _gram_per_pair(linop, resolved, n):
-    """Emit J^T J as a BE. Diagonal contributions from (b, b) self-pairs
-    are extracted into a single `arange(n)` band so it deduplicates with
-    a pure-diagonal H_res when present (e.g. LUKSAN17LS). Off-diagonal
-    (b1, b2) pairs (b1 != b2) emit one band each, with cols matching
-    J's cols family — aligns with block-uniform H_res (e.g. LUKSAN16LS).
+    """Emit J^T J as a BE by:
+      1. Computing per-(b1, b2)-pair output cols at trace time (k²
+         candidates, length-n int64 arrays each).
+      2. Sentinel-tolerant grouping over those cols to determine the
+         final output band count `new_k` and `group_inverse[b1*k+b2]`.
+      3. Running a SINGLE `segment_sum` whose bucket assignment uses
+         `group_inverse` directly — sources from pairs in the same
+         group land in the same output band cell. No post-hoc dedup
+         pass needed.
 
-    Returns None if any off-diagonal pair has a within-pair collision
-    (multiple m's map to the same j with different cols[b1][m] values).
-    Caller falls back to the Δ-based slot assignment.
+    The runtime scatter is still element-wise (m·k² product entries
+    into `new_k·n + 1` buckets), but the bucket array is now sized at
+    the deduped band count instead of the raw per-pair count, and we
+    avoid the second `segment_sum` along the band axis that
+    `_dedup_be_cols_equal` would have done.
+
+    Returns None on within-pair col collisions (multiple m's map to
+    the same j with different cols[b1][m] values for some pair — can't
+    represent as one band). Caller falls back to Δ-based.
     """
     from .._linops import BEllpack
+    from .add import _sentinel_merge_groups
     m = linop.out_size
     k = linop.k
     cols = np.stack(resolved, axis=-1)                     # (m, k) int64
-    n_off = k * (k - 1)                                    # off-diagonal pair count
-    n_bands = n_off + 1                                    # + 1 diagonal band
 
-    # Off-diagonal pair index table: each (b1, b2) with b1 != b2 gets a
-    # unique index in [0, n_off). C-order skipping the diagonal.
-    off_idx_table = np.full((k, k), -1, dtype=np.int64)
-    idx = 0
+    # Build per-(b1, b2) output cols and check for within-pair
+    # collisions. Loop runs at trace time over k² pairs; each pair's
+    # work is O(m) np ops.
+    raw_band_cols: list = []
     for b1 in range(k):
         for b2 in range(k):
-            if b1 != b2:
-                off_idx_table[b1, b2] = idx
-                idx += 1
+            c1 = cols[:, b1]
+            c2 = cols[:, b2]
+            mask = (c1 >= 0) & (c2 >= 0) & (c1 < n) & (c2 < n)
+            band_col = np.full(n, -1, dtype=np.int64)
+            if not mask.any():
+                raw_band_cols.append(band_col)
+                continue
+            valid_m_idx = np.where(mask)[0]
+            j_vals = c2[valid_m_idx]
+            i_vals = c1[valid_m_idx]
+            if j_vals.size > 1:
+                sort_idx = np.argsort(j_vals, kind="stable")
+                j_sorted = j_vals[sort_idx]
+                i_sorted = i_vals[sort_idx]
+                same_j = j_sorted[1:] == j_sorted[:-1]
+                i_diff = i_sorted[1:] != i_sorted[:-1]
+                if (same_j & i_diff).any():
+                    return None  # within-pair collision → bail
+            band_col[j_vals] = i_vals
+            raw_band_cols.append(band_col)
 
-    # Source grids in (b1, b2, m) C-order:
+    # Sentinel-tolerant grouping. Pairs whose implied cols are compatible
+    # (overlap-agree or sentinel-disjoint) share a final group.
+    group_cols, pair_inverse = _sentinel_merge_groups(raw_band_cols, n)
+    new_k = len(group_cols)
+    if new_k == 0 or new_k >= n:
+        return None  # nothing to emit, or storage would exceed dense
+
+    # Drop all-sentinel groups (no contribution; would just pollute nse).
+    keep_mask = np.array([
+        not (isinstance(g, np.ndarray) and bool((g < 0).all()))
+        for g in group_cols
+    ], dtype=bool)
+    if not keep_mask.all():
+        old_to_new = np.full(new_k, -1, dtype=np.intp)
+        old_to_new[keep_mask] = np.arange(int(keep_mask.sum()))
+        pair_inverse = old_to_new[pair_inverse]
+        group_cols = [g for g, k_ in zip(group_cols, keep_mask) if k_]
+        new_k = len(group_cols)
+        if new_k == 0:
+            return None
+
+    # Source-to-bucket mapping. Each source (b1, b2, m) lands at bucket
+    # `group_inverse[b1*k+b2] * n + cols[b2][m]` when valid.
     b1_grid = np.broadcast_to(
-        np.arange(k)[:, None, None], (k, k, m))            # (k, k, m)
+        np.arange(k)[:, None, None], (k, k, m))
     b2_grid = np.broadcast_to(
         np.arange(k)[None, :, None], (k, k, m))
     m_grid = np.broadcast_to(
         np.arange(m)[None, None, :], (k, k, m))
-    src_i = cols[m_grid, b1_grid]                          # (k, k, m)
-    src_j = cols[m_grid, b2_grid]                          # (k, k, m)
+    src_i = cols[m_grid, b1_grid]
+    src_j = cols[m_grid, b2_grid]
     valid = (src_i >= 0) & (src_j >= 0) & (src_i < n) & (src_j < n)
-    is_diag = b1_grid == b2_grid                           # (b, b) source
 
-    parking = n_bands * n
-    # Off-diagonal target: off_idx * n + j. Diagonal target: n_off * n + j.
-    off_idx = off_idx_table[b1_grid, b2_grid]
-    off_target = np.where(off_idx >= 0, off_idx, 0) * n + src_j
-    diag_target = n_off * n + src_j
-    target = np.where(is_diag, diag_target, off_target)
-    src_target = np.where(valid, target, parking)
+    pair_idx = b1_grid * k + b2_grid                       # (k, k, m)
+    src_group = pair_inverse[pair_idx]                     # (k, k, m)
+    valid = valid & (src_group >= 0)                       # drop sources in dropped groups
 
-    # Collision check on off-diagonal pairs (diagonal pairs can't collide:
-    # (b, b) at fixed b lands at (j=c[b][m], i=c[b][m]) so j == i by
-    # construction — multiple m's at same j always agree on i).
-    flat_target = src_target.reshape(-1)
-    flat_i = src_i.reshape(-1)
-    flat_valid = valid.reshape(-1) & ~is_diag.reshape(-1)
-    valid_idx = np.where(flat_valid)[0]
-    if valid_idx.size:
-        valid_targets = flat_target[valid_idx]
-        valid_is = flat_i[valid_idx]
-        order = np.argsort(valid_targets, kind="stable")
-        t_sorted = valid_targets[order]
-        i_sorted = valid_is[order]
-        if t_sorted.size > 1:
-            same_bucket = t_sorted[1:] == t_sorted[:-1]
-            i_diff = i_sorted[1:] != i_sorted[:-1]
-            if (same_bucket & i_diff).any():
-                return None  # off-diagonal collision → bail to fallback
+    parking = new_k * n
+    src_target = np.where(valid, src_group * n + src_j, parking)
 
-    # Build cols_be (trace time):
-    #   - off-diagonal bands: cols_be[off_idx, j] = i (= cols[b1][m] for
-    #     the valid source landing here).
-    #   - diagonal band: arange(n), with -1 sentinel at j-positions not
-    #     touched by any (b, b) source.
-    cols_be = np.full((n_bands, n), -1, dtype=np.int64)
-    cols_be_flat = cols_be.reshape(-1)
-    valid_flat_all = valid.reshape(-1)
-    cols_be_flat[flat_target[valid_flat_all]] = flat_i[valid_flat_all]
-    # The diagonal band's cols are set via the same write — for (b, b)
-    # sources, i = j, so cols_be[n_off, j] = j wherever a (b, b) hits j.
-
-    # Runtime: product per (b1, b2, m), segment_sum into the
-    # (n_off + 1)·n + 1 buckets.
+    # Runtime: full outer product (m·k² peak — tiny for LSQ-class
+    # workloads) → single segment_sum into `new_k·n + 1` buckets.
     outer = linop.data[:, :, None] * linop.data[:, None, :]
     products = outer.transpose(1, 2, 0).reshape(-1)        # (k * k * m,)
     seg_ids = jnp.asarray(src_target.reshape(-1))
     aggregated = jax.ops.segment_sum(
         products, seg_ids, num_segments=parking + 1)
-    data_be = aggregated[:parking].reshape(n_bands, n).T   # (n, n_bands)
+    data_be = aggregated[:parking].reshape(new_k, n).T     # (n, new_k)
 
     return BEllpack(
         start_row=0, end_row=n,
-        in_cols=tuple(cols_be[b] for b in range(n_bands)),
+        in_cols=tuple(group_cols),
         data=data_be,
         out_size=n, in_size=n,
         batch_shape=(),

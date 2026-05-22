@@ -484,17 +484,17 @@
     },
     "LUKSAN15LS": {
       "n": 100,
-      "nse": 991,
+      "nse": 1090,
       "group": "unconstrained"
     },
     "LUKSAN16LS": {
       "n": 100,
-      "nse": 894,
+      "nse": 796,
       "group": "unconstrained"
     },
     "LUKSAN17LS": {
       "n": 100,
-      "nse": 592,
+      "nse": 692,
       "group": "unconstrained"
     },
     "LUKSAN21LS": {
