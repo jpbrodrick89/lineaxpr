@@ -264,12 +264,12 @@
     },
     "DRCAV1LQ": {
       "n": 4489,
-      "nse": 709128,
+      "nse": 407169,
       "group": "unconstrained"
     },
     "DRCAV2LQ": {
       "n": 4489,
-      "nse": 709128,
+      "nse": 407169,
       "group": "unconstrained"
     },
     "EDENSCH": {
@@ -554,7 +554,7 @@
     },
     "SBRYBND": {
       "n": 5000,
-      "nse": 214881,
+      "nse": 64958,
       "group": "unconstrained"
     },
     "SPARSINE": {

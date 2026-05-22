@@ -604,14 +604,23 @@ def lsq_hessian_path(f, y, *, format: str = "dense"):
         # BCOO J — no structural Gram path; pre-LSQ wins.
         return None
 
-    if isinstance(J_linop, BEllpack):
-        # Empirical gate: when the walker exposes J as a BE, pre-LSQ is
-        # uniformly faster than LSQ-decompose-plus-recombine. Measured
-        # across all 8 J=BE LSQ-firing problems (BROYDN3DLS, CYCLIC3LS,
-        # LUKSAN13-17/21LS): LSQ-on runtime is 0.38–0.96x of pre-LSQ.
-        # nse is equal or better with pre-LSQ on 6 of 8; the remaining
-        # 2 (BROYDN3DLS, CYCLIC3LS) gain nse from LSQ but at runtime
-        # cost — the runtime improvement is prioritised.
+    import os as _os
+    _LSQ_J_K_THRESHOLD = int(
+        _os.environ.get('LINEAXPR_LSQ_J_K_THRESHOLD', '7'))
+    if (isinstance(J_linop, BEllpack)
+            and J_linop.k < _LSQ_J_K_THRESHOLD):
+        # Low-k J=BE: pre-LSQ uniformly faster AND lower-or-equal nse
+        # vs LSQ-decompose-plus-recombine. Measured across 8 J=BE
+        # k=3..4 problems (BROYDN3DLS, CYCLIC3LS, LUKSAN13-17/21LS):
+        # LSQ-on runtime is 0.38–0.96x of pre-LSQ; LSQ-off nse is
+        # equal or better on 6 of 8 (post recent dedup improvements,
+        # all 8 are at structural minimum under pre-LSQ).
+        #
+        # High-k J=BE (e.g. DRCAV1LQ/2LQ k=13, Gram k=41): pre-LSQ's
+        # walker accumulates many cell-coincidence duplicates from the
+        # k² pairwise band products. LSQ's structural Gram catches
+        # these. DRCAV at n=4489: pre-LSQ 709128 nse @ 1483µs vs LSQ
+        # 407169 nse @ 1281µs — wins on both axes.
         return None
 
     H_gn_be = _gram_bellpack_from_walker_linop(J_linop, n)
@@ -691,9 +700,12 @@ def lsq_hessian_path(f, y, *, format: str = "dense"):
         # didn't produce. Bail to pre-LSQ. (LUKSAN13/15/16/17 and
         # COATING fall here: their `lin_in_r` walk drops to BCOO at
         # a `pad(interior=1)` eqn early in the chain.)
-        if (isinstance(H_gn, BEllpack)
-                and isinstance(H_res_raw, sparse.BCOO)):
-            return None
+        # BE+BCOO combine gate: removed. Was protective for J=BE
+        # low-k (LUKSAN13/15/16/17, COATING) where the H_gn+H_res
+        # concat produced more dups than pre-LSQ. Those cases are now
+        # gated upstream by the J.k threshold; problems that reach
+        # this point (J.k >= 7) benefit from running the full LSQ
+        # combine even when H_res is BCOO (DRCAV1LQ/2LQ class).
         try:
             H_res = _scale_scalar(H_res_raw, 2.0)
         except NotImplementedError:
