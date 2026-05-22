@@ -797,31 +797,51 @@ def _add_be_overlap_merge(ep1, ep2, n):
     # than dense" case downstream, so no separate guard needed here.
     if not isinstance(merged_ov, BEllpack):
         return None
-    # `merged_ov.k` can drop below `max(ep1.k, ep2.k)` when `_add_be_
-    # dedup` groups bands WITHIN one of `ov1` / `ov2` whose full
-    # col-arrays collapsed to equal keys on the slice — bands that
-    # were distinct at the full row range, indistinguishable at the
-    # overlap range. Head/tail pieces still carry the full `ep_i.k`
-    # bands (their slice may not expose the same equality), so the
-    # row-disjoint-union requires padding everything up to
-    # `max(merged_ov.k, ep1.k, ep2.k)` with `-1` sentinel cols.
-    k_max = max(merged_ov.k, ep1.k, ep2.k)
-    if merged_ov.k < k_max:
-        merged_ov = _pad_be_bands(merged_ov, k_max)
-    pieces = []
+    # Since `lo = max(ep1.start_row, ep2.start_row)`, at most one
+    # operand can start before `lo` (the other equals it). Same for
+    # tail. Assert and bind explicitly.
+    assert not (ep1.start_row < lo and ep2.start_row < lo)
+    assert not (ep1.end_row > hi and ep2.end_row > hi)
+
     if ep1.start_row < lo:
-        pieces.append(_pad_be_bands(
-            _slice_be_rows(ep1, ep1.start_row, lo), k_max))
-    if ep2.start_row < lo:
-        pieces.append(_pad_be_bands(
-            _slice_be_rows(ep2, ep2.start_row, lo), k_max))
-    pieces.append(merged_ov)
+        head = _slice_be_rows(ep1, ep1.start_row, lo)
+    elif ep2.start_row < lo:
+        head = _slice_be_rows(ep2, ep2.start_row, lo)
+    else:
+        head = None
+
     if ep1.end_row > hi:
-        pieces.append(_pad_be_bands(
-            _slice_be_rows(ep1, hi, ep1.end_row), k_max))
-    if ep2.end_row > hi:
-        pieces.append(_pad_be_bands(
-            _slice_be_rows(ep2, hi, ep2.end_row), k_max))
+        tail = _slice_be_rows(ep1, hi, ep1.end_row)
+    elif ep2.end_row > hi:
+        tail = _slice_be_rows(ep2, hi, ep2.end_row)
+    else:
+        tail = None
+
+    # Head/tail pieces inherit the source operand's full band count,
+    # but their cols may become internally cols-equal on the slice
+    # (rows where bands differed got sliced away). `_dedup_be_cols_equal`
+    # collapses those — BROYDN3DLS-class: v0.b0 and v0.b6 are
+    # non-mergeable in v0 (conflict at boundary row 1) but cell-
+    # coincident at every tail row → tail.k drops from 7 to 5 after
+    # dedup. Slot indices stay aligned across pieces because
+    # `_sentinel_merge_groups` is first-occurrence-deterministic:
+    # same source band order in head / overlap / tail → same group
+    # ordering → consistent slot semantics.
+    #
+    # Gate dedup on `piece.k > running k_max` — when a piece can't
+    # reduce k_max, deduping it just reorders bands relative to other
+    # pieces, which empirically inflates nse on a subset of problems
+    # (BROYDN7D: +4997 nse under unconditional dedup vs 0 under gated).
+    if head is not None and head.k > merged_ov.k:
+        head = _dedup_be_cols_equal(head)
+    head_kmax = max(merged_ov.k, head.k if head is not None else 0)
+    if tail is not None and tail.k > head_kmax:
+        tail = _dedup_be_cols_equal(tail)
+
+    pieces = [p for p in (head, merged_ov, tail) if p is not None]
+    k_max = max(p.k for p in pieces)
+    pieces = [_pad_be_bands(p, k_max) if p.k < k_max else p
+              for p in pieces]
     return _be_row_disjoint_union(pieces, n)
 
 
