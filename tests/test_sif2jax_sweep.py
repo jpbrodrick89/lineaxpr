@@ -83,11 +83,6 @@ KNOWN_UNIMPLEMENTED: dict[str, str] = {
     # n ≤ 8); now surfaced since the shortcut is removed.
     **{f"PALMER{k}{v}": "scan primitive (from polyval) unimplemented"
        for k in "12345678" for v in ("A", "B", "C", "D", "E")},
-    # SBRYBND reaches an `add_any(BE_T, BE_F)` mixed-transposed-flag
-    # operands case in `promote_formats` — a latent upstream rule
-    # dropping `transposed` (or putting V at the wrong axis).
-    # Separate investigation cycle.
-    "SBRYBND": "BE_T + BE_F mixed-flag add (latent walker bug)",
 }
 
 # Constructor kwargs for smaller variants of problems whose default size

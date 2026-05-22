@@ -552,6 +552,11 @@
       "nse": 12292,
       "group": "bounded"
     },
+    "SBRYBND": {
+      "n": 5000,
+      "nse": 214881,
+      "group": "unconstrained"
+    },
     "SPARSINE": {
       "n": 5000,
       "nse": 185000,

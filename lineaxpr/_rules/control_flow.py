@@ -142,15 +142,20 @@ def _select_n_rule(invals, traced, n, **params):
         if isinstance(t_case, ConstantDiagonal):
             # CD = c·I — emit data as a 0-d scalar; BE infers the
             # "scalar" layout and downstream sites broadcast on demand.
+            # `transposed=True` matches the V-at-0 post-vmap convention
+            # the rest of the walker uses; lifting to BE_F here would
+            # mismatch downstream add_any operands (SBRYBND class).
             t_case = BEllpack(
                 0, t_case.n, (np.arange(t_case.n),),
                 jnp.asarray(t_case.data),
                 t_case.n, t_case.n,
+                transposed=True,
             )
         elif isinstance(t_case, Diagonal):
             t_case = BEllpack(
                 0, t_case.n, (np.arange(t_case.n),), t_case.data,
                 t_case.n, t_case.n,
+                transposed=True,
             )
         # BCOO: mask data entries by row-predicate. Under V-at-0
         # post-vmap layout the BCOO has `(V, primal_out)` axes —
