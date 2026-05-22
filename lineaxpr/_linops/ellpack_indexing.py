@@ -437,52 +437,95 @@ def _be_build_from_order_stack(updates, order_stack, start, out_size):
             transposed=updates.transposed,
         )
 
-    # General path: one fancy-gather → transpose+flatten band dims.
-    if kind == "scalar":
-        # Scalar-layout fast path: nothing to gather.
-        new_data = updates.data
-    elif kind == "rows_equal":
-        # Row-uniform source → output is rows_equal `(1, k_out)`.
-        # Output band `(b*dup + d)*ep_k + k_idx` = `updates.data[b, 0,
-        # k_idx]` (or `updates.data[0, k_idx]` if unbatched). Tile
-        # along the `dup` axis and flatten `(b, d, k_idx)` band-major.
-        if updates.n_batch == 0:
-            # data shape `(1, ep_k)` (B implicitly 1). Output bands
-            # `d*ep_k + k_idx` → tile data along d.
-            new_data = jnp.tile(updates.data, (1, dup))         # (1, dup*ep_k)
-        else:
-            # data shape `(B, 1, ep_k)` → permute to `(1, B, ep_k)`,
-            # broadcast a `dup` axis, flatten to `(1, B*dup*ep_k)`.
-            base = jnp.transpose(updates.data, (1, 0, 2))       # (1, B, ep_k)
-            tiled = jnp.broadcast_to(
-                base[:, :, None, :], (1, B, dup, ep_k)
-            )
-            new_data = tiled.reshape(1, k_out)
-    else:
-        # cols_equal / full: now we genuinely need the broadcast view
-        # for the fancy-gather. Build it lazily so it isn't emitted
-        # on the B=1 dup=1 fast path above.
-        d2d = updates.data_broadcast
-        data_b = d2d if updates.n_batch == 1 else d2d[None]
-        batch_idx = jnp.arange(B)[:, None, None]
-        gathered = data_b[batch_idx, order_stack]  # (B, K, dup, ep_k)
-        new_data = gathered.transpose(1, 0, 2, 3).reshape(K, k_out)
+    # General path: build cols first (cheap np work), detect band
+    # duplicates at trace time, then build data with the dedup baked
+    # in. Scatter patterns with `dup > 1` and overlapping band-shuffles
+    # routinely emit identical cols across multiple (b, d, k_idx)
+    # tuples (e.g. the SCATTER_COMPACT_DUP synthetic's perms), and
+    # passing those through unmerged would force downstream
+    # `_add_be_dedup` to handle multi-band-per-operand groups.
 
     # in_cols: iterate (b, d, k_idx) matching the data flatten order.
-    # Shared 1D cols (no batch axis) index directly by src; batched
-    # cols index per-batch.
-    new_in_cols = []
+    new_in_cols_raw: list[ColArr] = []
     for b in range(B):
         for d in range(dup):
             src = order_stack[b, :, d]
             for col in updates.in_cols:
                 col_np = col if isinstance(col, np.ndarray) else np.asarray(col)
                 gathered_col = col_np[src] if col_np.ndim == 1 else col_np[b, src]
-                new_in_cols.append(gathered_col.astype(np.intp))
+                new_in_cols_raw.append(gathered_col.astype(np.intp))
+
+    # Exact `_col_key` dedup over the gathered cols.
+    group_cols_list: list[ColArr] = []
+    group_key_to_idx: dict = {}
+    inverse = np.empty(k_out, dtype=np.intp)
+    for i, c in enumerate(new_in_cols_raw):
+        cn = c if isinstance(c, np.ndarray) else np.asarray(c)
+        key = (cn.shape, cn.tobytes())
+        g = group_key_to_idx.get(key)
+        if g is None:
+            g = len(group_cols_list)
+            group_key_to_idx[key] = g
+            group_cols_list.append(c)
+        inverse[i] = g
+    new_k = len(group_cols_list)
+
+    # Compute data. Build group-summed data directly where dedup is
+    # available; otherwise the original "full k_out" tensor.
+    if kind == "scalar":
+        # Scalar-layout source: every (K, k_out) cell equals `updates.data`.
+        # Group-sum reduces to: per-group, count of contributing
+        # (b, d, k_idx) tuples scaled by the scalar.
+        if new_k < k_out:
+            counts = np.bincount(inverse, minlength=new_k).astype(
+                np.dtype(updates.dtype))
+            # broadcast count across rows → (K, new_k) full layout (the
+            # merged data is row-uniform but may differ across bands
+            # when group sizes differ → fall back to rows_equal layout
+            # if counts are uniform, else full).
+            if int(counts.min()) == int(counts.max()):
+                # uniform → `(1, new_k)` rows_equal, scaled scalar value.
+                new_data = (jnp.asarray(counts[None, :]) * updates.data)
+            else:
+                new_data = jnp.broadcast_to(
+                    updates.data, (K, 1)
+                ) * jnp.asarray(counts[None, :])
+        else:
+            new_data = updates.data
+    elif kind == "rows_equal":
+        # Row-uniform source → `(1, k_out)`; group-sum reduces to a
+        # `segment_sum` along the band axis.
+        if updates.n_batch == 0:
+            base = jnp.tile(updates.data, (1, dup))             # (1, dup*ep_k)
+        else:
+            tiled = jnp.broadcast_to(
+                jnp.transpose(updates.data, (1, 0, 2))[:, :, None, :],
+                (1, B, dup, ep_k),
+            )
+            base = tiled.reshape(1, k_out)
+        if new_k < k_out:
+            new_data = jax.ops.segment_sum(
+                base[0], jnp.asarray(inverse), num_segments=new_k)[None]
+        else:
+            new_data = base
+    else:
+        # cols_equal / full: fancy-gather into (K, k_out), then segment-
+        # sum along the band axis when dedup fires.
+        d2d = updates.data_broadcast
+        data_b = d2d if updates.n_batch == 1 else d2d[None]
+        batch_idx = jnp.arange(B)[:, None, None]
+        gathered = data_b[batch_idx, order_stack]  # (B, K, dup, ep_k)
+        base = gathered.transpose(1, 0, 2, 3).reshape(K, k_out)
+        if new_k < k_out:
+            new_data = jax.ops.segment_sum(
+                base.T, jnp.asarray(inverse),
+                num_segments=new_k).T                # (K, new_k)
+        else:
+            new_data = base
 
     return BEllpack(
         start_row=start, end_row=start + K,
-        in_cols=tuple(new_in_cols), data=new_data,
+        in_cols=tuple(group_cols_list), data=new_data,
         out_size=out_size, in_size=updates.in_size,
         transposed=updates.transposed,
     )
