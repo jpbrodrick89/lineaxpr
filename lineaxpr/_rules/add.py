@@ -731,6 +731,38 @@ def _be_row_disjoint_union(pieces, n):
     )
 
 
+def _be_row_disjoint_union_with_gap(a, b, n):
+    """Row-disjoint union of exactly two BEllpacks `a`, `b` whose row
+    ranges may have a gap between them. Inserts an all-sentinel-col
+    zero-data filler piece for the gap, then calls
+    `_be_row_disjoint_union` on the three abutting pieces.
+
+    Used by `_add_rule_canonical`'s row-disjoint branch (add is binary
+    so `vals` is always length 2). CYCLIC3LS-class boundary
+    contributions arrive at rows `[1, 2)` and `[n-1, n)`; without this
+    path they'd promote to BCOO and accumulate dups across every
+    downstream `add_any`.
+    """
+    assert isinstance(a, BEllpack) and isinstance(b, BEllpack)
+    lo, hi = (a, b) if a.start_row <= b.start_row else (b, a)
+    gap = hi.start_row - lo.end_row
+    assert gap >= 0, (
+        f"_be_row_disjoint_union_with_gap: overlapping ranges "
+        f"[{lo.start_row},{lo.end_row}) and "
+        f"[{hi.start_row},{hi.end_row})."
+    )
+    if gap == 0:
+        return _be_row_disjoint_union([lo, hi], n)
+    k = lo.k
+    filler = BEllpack(
+        start_row=lo.end_row, end_row=hi.start_row,
+        in_cols=tuple(np.full(gap, -1, dtype=np.int64) for _ in range(k)),
+        data=jnp.zeros((gap, k), dtype=lo.dtype),
+        out_size=lo.out_size, in_size=lo.in_size,
+    )
+    return _be_row_disjoint_union([lo, filler, hi], n)
+
+
 def _add_be_overlap_merge(ep1, ep2, n):
     """Overlap-merge for exactly two unbatched BEllpacks with partially
     overlapping row ranges. Slices both to the overlap, recurses to
@@ -1129,23 +1161,35 @@ def _add_rule_canonical(invals, traced, n):
             batch_shape=first.batch_shape), n)
 
     # Row-disjoint union: all-BE with same k / out_size / in_size /
-    # batch_shape=(), row ranges pairwise non-overlapping and union
-    # contiguous. Produced by `reduce_sum → pad` chains (COATING-
-    # class) — each operand is a sparse row-vector at a different
-    # position. Concatenate per-row values and cols along the row
-    # axis to emit one BE spanning the union range without a BCOO
-    # promote per operand.
+    # batch_shape=(), row ranges pairwise non-overlapping. Two regimes:
+    # - Abutting pieces (COATING-class `reduce_sum → pad` chains) go
+    #   straight through `_be_row_disjoint_union`.
+    # - With a gap between pieces (CYCLIC3LS-class boundary
+    #   contributions at rows 0/1 and n-2/n-1) the binary-add case
+    #   inserts an all-sentinel zero-data filler via
+    #   `_be_row_disjoint_union_with_gap`. Keeps the result a single
+    #   contiguous BE so downstream adds stay structural, avoiding the
+    #   BCOO concat chain that otherwise inflates nse ~1.8× across
+    #   every subsequent `add_any`.
     if (first.batch_shape == ()
             and all(v.batch_shape == () and v.out_size == first.out_size
                     and v.in_size == first.in_size and v.k == first.k
                     for v in vals)):
         sorted_vals = sorted(vals, key=lambda v: v.start_row)
-        abut = all(
-            sorted_vals[i].end_row == sorted_vals[i + 1].start_row
+        disjoint = all(
+            sorted_vals[i].end_row <= sorted_vals[i + 1].start_row
             for i in range(len(sorted_vals) - 1)
         )
-        if abut:
-            return _be_row_disjoint_union(sorted_vals, n)
+        if disjoint:
+            abut = all(
+                sorted_vals[i].end_row == sorted_vals[i + 1].start_row
+                for i in range(len(sorted_vals) - 1)
+            )
+            if abut:
+                return _be_row_disjoint_union(sorted_vals, n)
+            if len(sorted_vals) == 2:
+                return _be_row_disjoint_union_with_gap(
+                    sorted_vals[0], sorted_vals[1], n)
 
     # Overlap merge for exactly two unbatched BEllpacks with non-trivial
     # overlapping (non-same, non-disjoint) row ranges.
