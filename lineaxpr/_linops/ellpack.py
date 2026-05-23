@@ -76,7 +76,7 @@ class BEllpack:
 
     __slots__ = ("start_row", "end_row", "in_cols", "data",
                  "out_size", "in_size", "batch_shape", "transposed",
-                 "v_axis")
+                 "v_axis", "_has_sentinel")
 
     start_row: int
     end_row: int
@@ -102,7 +102,8 @@ class BEllpack:
                  out_size: int, in_size: int,
                  batch_shape: tuple[int, ...] = (),
                  transposed: bool = False,
-                 v_axis: int | None = None):
+                 v_axis: int | None = None,
+                 has_sentinel: bool | None = None):
         self.start_row = int(start_row)
         self.end_row = int(end_row)
         self.in_cols = tuple(in_cols)
@@ -115,6 +116,9 @@ class BEllpack:
         self.in_size = int(in_size)
         self.transposed = bool(transposed)
         self.v_axis = None if v_axis is None else int(v_axis)
+        self._has_sentinel = (
+            None if has_sentinel is None else bool(has_sentinel)
+        )
 
     @property
     def nrows(self):
@@ -201,6 +205,26 @@ class BEllpack:
             out_size=target_rows, in_size=self.in_size,
             transposed=self.transposed,
         )
+
+    @property
+    def has_sentinel(self) -> bool:
+        cached = self._has_sentinel
+        if cached is not None:
+            return cached
+        for c in self.in_cols:
+            if isinstance(c, np.ndarray):
+                if (c < 0).any():
+                    self._has_sentinel = True
+                    return True
+            elif isinstance(c, jax.Array) and not isinstance(c, jax.core.Tracer):
+                if bool((c < 0).any()):
+                    self._has_sentinel = True
+                    return True
+            else:
+                self._has_sentinel = True
+                return True
+        self._has_sentinel = False
+        return False
 
     @property
     def nse(self):
@@ -1003,8 +1027,14 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
                                shape=e.shape,
                                indices_sorted=not e.transposed,
                                unique_indices=True)
-        # Traced cols — mask values.
+        # Traced cols.
         cols_j = jnp.asarray(cols_b)
+        if not e.has_sentinel:
+            indices = _stack(jnp.asarray(rows_1d), cols_j, axis=1)
+            # pyrefly: ignore [bad-argument-type]
+            return sparse.BCOO((data_1d, indices), shape=e.shape,
+                               indices_sorted=not e.transposed,
+                               unique_indices=True)
         mask = cols_j >= 0
         cols_safe = jnp.where(mask, cols_j, 0)
         vals_safe = jnp.where(mask, data_1d, jnp.zeros((), e.dtype))
@@ -1048,6 +1078,32 @@ def _ellpack_to_bcoo(e: "BEllpack") -> sparse.BCOO:
         return sparse.BCOO((jnp.take(vals_flat, keep), indices),
                            shape=e.shape)
     # Traced cols — gate by k.
+    # Sentinel-free fast path: producer guarantees no `-1` cols. Keep
+    # the per-band K-input concat shape (which XLA SIMD-parallelises
+    # 4× on NONCVX-class) — only the `jnp.where` masks drop out.
+    if not e.has_sentinel and k <= _BE_TO_BCOO_LOOP_K_THRESHOLD:
+        rows_parts, cols_parts, vals_parts = [], [], []
+        for b in range(k):
+            rows_parts.append(jnp.asarray(rows_1d))
+            cols_parts.append(jnp.asarray(per_band_cols[b]))
+            vals_parts.append(e_data[:, b])
+        rows_flat = jnp.concatenate(rows_parts)
+        cols_flat = jnp.concatenate(cols_parts)
+        vals_flat = jnp.concatenate(vals_parts)
+        indices = _stack(rows_flat, cols_flat, axis=1)
+        # pyrefly: ignore [bad-argument-type]
+        return sparse.BCOO((vals_flat, indices), shape=e.shape)
+    if not e.has_sentinel:
+        # Large-k sentinel-free: single-shot stack+reshape (matches the
+        # masked vec path's structure, just no `jnp.where`).
+        rows_flat_np = np.concatenate([rows_1d] * k)
+        cols_flat = jnp.concatenate(
+            [jnp.asarray(c) for c in per_band_cols]
+        )
+        vals_flat = e_data.T.reshape(-1)
+        indices = _stack(jnp.asarray(rows_flat_np), cols_flat, axis=1)
+        # pyrefly: ignore [bad-argument-type]
+        return sparse.BCOO((vals_flat, indices), shape=e.shape)
     if k <= _BE_TO_BCOO_LOOP_K_THRESHOLD:
         # Loop form (old): K per-band jnp.where + K-input concat.
         rows_parts, cols_parts, vals_parts = [], [], []
