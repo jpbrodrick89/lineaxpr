@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 
 import jax
 import jax.numpy as jnp
@@ -144,15 +145,40 @@ def run(model_name: str = "cartpole", T: int = 20):
         print("\n4. matplotlib not available — skipping plot")
 
     # ------------------------------------------------------------------
-    # 5. Summary
+    # 5. Timing: jax.jacobian vs lineaxpr.jacfwd
+    # ------------------------------------------------------------------
+    def _time_fn(fn, x, n_warmup=5, n_runs=8, n_iter=20):
+        fn_jit = jax.jit(fn)
+        for _ in range(n_warmup):
+            jax.block_until_ready(fn_jit(x))
+        mins = []
+        for _ in range(n_runs):
+            t0 = time.perf_counter()
+            for _ in range(n_iter):
+                jax.block_until_ready(fn_jit(x))
+            mins.append((time.perf_counter() - t0) * 1e6 / n_iter)
+        mins.sort()
+        return mins[0], mins[len(mins) // 2]   # floor, median-of-8
+
+    print(f"\n5. Timing  (jax.jacobian {z_dim} passes vs lineaxpr 1 walk)")
+    t_jax_min, t_jax_med = _time_fn(jax.jacobian(f), z0)
+    print(f"   jax.jacobian  : min={t_jax_min:7.1f} µs  median={t_jax_med:7.1f} µs")
+    t_lx_min, t_lx_med   = _time_fn(lineaxpr.jacfwd(f), z0)
+    print(f"   lineaxpr      : min={t_lx_min:7.1f} µs  median={t_lx_med:7.1f} µs")
+    ratio_min = t_jax_min / max(t_lx_min, 1e-3)
+    ratio_med = t_jax_med / max(t_lx_med, 1e-3)
+    print(f"   speedup       : {ratio_min:.2f}× (min)  {ratio_med:.2f}× (median)")
+
+    # ------------------------------------------------------------------
+    # 6. Summary
     # ------------------------------------------------------------------
     print(f"\n{'='*62}")
     print(f"  Summary")
     print(f"  Jacobian {res_dim}×{z_dim} = {dense_size} dense elements")
     print(f"  lineaxpr nse = {nse}  ({100*nse/dense_size:.2f}% fill)")
     print(f"  Sparsity ratio: {dense_size // max(nse, 1)}× fewer stored values")
-    print(f"  jax.jacobian needs {z_dim} forward passes;  "
-          f"lineaxpr needs 1 linearize + structural walk")
+    print(f"  jax.jacobian : {t_jax_min:.1f} µs min  |  lineaxpr : {t_lx_min:.1f} µs min")
+    print(f"  Speedup: {ratio_min:.2f}×")
     print(f"{'='*62}")
 
 
